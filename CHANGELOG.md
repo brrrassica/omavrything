@@ -34,6 +34,14 @@ Notable changes to `omavrything`. The format follows
   responses are dropped, so a slow older query cannot overwrite the current
   results.
 
+- **Defensive correctness fixes for watcher, NTFS parsing, and materialization**
+  (issues #138, #139, #140). A panicking materialization thread now clears the
+  `materializing` latch before unwinding so an evicted index cannot stay stuck
+  in `loading`. Directory renames remap pending inotify move cookies, preventing
+  stale child-rename paths from desyncing the index. NTFS data runs reject
+  negative LCNs, skip zero-length runs, and use checked arithmetic in the MFT
+  reader to avoid hangs or bogus seeks on corrupt metadata.
+
 ## [0.2.8] — 2026-11-21
 
 ### Fixed

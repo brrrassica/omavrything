@@ -181,8 +181,13 @@ impl IndexManager {
             .name("omavry-materialize".into())
             .stack_size(512 * 1024)
             .spawn(move || {
-                this.with_index_mut(|_| {});
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    this.with_index_mut(|_| {});
+                }));
                 this.materializing.store(false, Ordering::Release);
+                if let Err(payload) = result {
+                    std::panic::resume_unwind(payload);
+                }
             });
         if spawned.is_err() {
             self.materializing.store(false, Ordering::Release);
