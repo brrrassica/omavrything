@@ -27,6 +27,13 @@ Notable changes to `omavrything`. The format follows
   before publication, so a checksum-valid stale snapshot cannot hide a newer
   image behind the `.prev` fallback.
 
+- **The search overlay no longer reopens after dismiss or shows stale results**
+  (issues #141, #142). `close()` and `dismiss()` now clear the pending socket
+  probe so a late daemon-discovery response cannot reopen a dismissed overlay.
+  Search responses are tagged with a monotonic request sequence and stale
+  responses are dropped, so a slow older query cannot overwrite the current
+  results.
+
 ## [0.2.8] — 2026-11-21
 
 ### Fixed
