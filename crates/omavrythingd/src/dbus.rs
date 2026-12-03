@@ -347,7 +347,9 @@ impl Manager {
             self.index.touch();
             let entries = self.index.len() as u64;
             let _ = self.events.send(IndexEvent::Changed { entries });
-            let _ = self.config.remember_volume(&device.to_string_lossy());
+            if let Err(e) = self.config.remember_volume(&device.to_string_lossy()) {
+                warn!(device = %device.display(), error = %e, "failed to persist remembered volume");
+            }
             return Ok(mount_point.display().to_string());
         }
 
@@ -372,7 +374,9 @@ impl Manager {
             &mount_point.display().to_string(),
         )
         .await?;
-        let _ = self.config.remember_volume(&device.to_string_lossy());
+        if let Err(e) = self.config.remember_volume(&device.to_string_lossy()) {
+            warn!(device = %device.display(), error = %e, "failed to persist remembered volume");
+        }
         Ok(mount_point.display().to_string())
     }
 
@@ -405,7 +409,9 @@ impl Manager {
 
         let entries = self.index.len() as u64;
         let _ = self.events.send(IndexEvent::Changed { entries });
-        let _ = self.config.remember_volume(&device.to_string_lossy());
+        if let Err(e) = self.config.remember_volume(&device.to_string_lossy()) {
+            warn!(device = %device.display(), error = %e, "failed to persist remembered volume");
+        }
         Ok(mount_point.display().to_string())
     }
 
@@ -433,8 +439,14 @@ impl Manager {
             .with_index_mut(|idx| idx.remove_root(&mount_point));
         self.index.touch();
         let mut ownership = ntfs::MountOwnership::load(ntfs::default_ownership_path());
-        let _ = ownership.forget(&mount_point);
-        let _ = self.config.forget_volume(&device.to_string_lossy());
+        if ownership.forget(&mount_point) {
+            if let Err(e) = ownership.save() {
+                warn!(mount_point = %mount_point.display(), error = %e, "failed to persist mount ownership");
+            }
+        }
+        if let Err(e) = self.config.forget_volume(&device.to_string_lossy()) {
+            warn!(device = %device.display(), error = %e, "failed to persist forgotten volume");
+        }
         let entries = self.index.len() as u64;
         let _ = self.events.send(IndexEvent::Changed { entries });
         Ok(())

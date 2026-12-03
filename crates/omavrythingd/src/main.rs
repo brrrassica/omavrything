@@ -899,20 +899,29 @@ pub(crate) fn run_ntfs_startup(
     // while the daemon was down has its index entries dropped (B8). A mount
     // that is live again is re-indexed below by the normal partition pass.
     {
-        let mut o = ownership.lock().unwrap_or_else(|e| e.into_inner());
-        if !o.is_empty() {
-            info!(mounts = o.len(), "ntfs: tracked mount ownership");
-        }
-        // B8: a recorded mount that is no longer live had its entries indexed
-        // before the daemon stopped; drop them so the index matches the volume.
-        // `drop_mount_entries` is a no-op for a mount that is live again, which
-        // the partition pass below then re-indexes.
-        for mp in o.mount_points() {
-            ntfs::drop_mount_entries(&index, &mp);
-        }
-        // Prune the state of mounts that are no longer live.
-        if let Err(e) = o.reconcile() {
-            warn!(error = %e, "ntfs: could not persist the reconciled ownership state");
+        let snapshot = {
+            let mut o = ownership.lock().unwrap_or_else(|e| e.into_inner());
+            if !o.is_empty() {
+                info!(mounts = o.len(), "ntfs: tracked mount ownership");
+            }
+            // B8: a recorded mount that is no longer live had its entries indexed
+            // before the daemon stopped; drop them so the index matches the volume.
+            // `drop_mount_entries` is a no-op for a mount that is live again, which
+            // the partition pass below then re-indexes.
+            for mp in o.mount_points() {
+                ntfs::drop_mount_entries(&index, &mp);
+            }
+            // Prune the state of mounts that are no longer live.
+            if o.reconcile() {
+                Some(o.save_snapshot())
+            } else {
+                None
+            }
+        };
+        if let Some((path, body)) = snapshot {
+            if let Err(e) = ntfs::MountOwnership::save_snapshot_to(&path, &body) {
+                warn!(error = %e, "ntfs: could not persist the reconciled ownership state");
+            }
         }
     }
     {

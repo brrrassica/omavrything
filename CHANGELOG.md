@@ -42,6 +42,15 @@ Notable changes to `omavrything`. The format follows
   negative LCNs, skip zero-length runs, and use checked arithmetic in the MFT
   reader to avoid hangs or bogus seeks on corrupt metadata.
 
+- **State persistence no longer races, diverges, or stalls on disk I/O**
+  (issues #145, #146, #147). `FileConfig::save` writes through a unique temp
+  file so concurrent savers cannot collide on a fixed name. `remember_volume`
+  and `forget_volume` serialize state saves and only apply in-memory mutations
+  after a successful write, and D-Bus callers log persistence failures instead
+  of silently discarding them. `MountOwnership` and `NtfsPolicy` capture a
+  snapshot under the mutex and perform the atomic file write after dropping the
+  guard, so mount/policy users are not stalled by disk I/O.
+
 ## [0.2.8] — 2026-11-21
 
 ### Fixed
