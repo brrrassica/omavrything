@@ -113,6 +113,10 @@ pub fn fs_kind(fs_type: &str) -> FsKind {
 
 /// Whether a filesystem type is a kernel pseudo-filesystem that should not be
 /// indexed.
+///
+/// Network and remote filesystems are never auto-indexed either; the network
+/// portion delegates to [`is_network_fs`] so both lists stay in sync (issue
+/// 144).
 pub fn is_pseudo_fs(fs_type: &str) -> bool {
     matches!(
         fs_type,
@@ -140,22 +144,7 @@ pub fn is_pseudo_fs(fs_type: &str) -> bool {
             | "rpc_pipefs"
             | "nsfs"
             | "efivarfs"
-            // Network and remote filesystems: traversing them is slow and can
-            // block, so they are never auto-indexed.
-            | "nfs"
-            | "nfs4"
-            | "cifs"
-            | "smb3"
-            | "9p"
-            | "ceph"
-            | "glusterfs"
-            | "afs"
-            | "davfs"
-            | "davfs2"
-            | "fuse.sshfs"
-            | "fuse.rclone"
-            | "fuse.smbnetfs"
-    )
+    ) || is_network_fs(fs_type)
 }
 
 /// Whether a filesystem type is a network/remote filesystem (A6). Traversal of
@@ -273,8 +262,18 @@ tmpfs /run tmpfs rw,nosuid,nodev,relatime,size=3276800k 0 0
         assert!(is_pseudo_fs("cgroup2"));
         assert!(is_pseudo_fs("nfs"));
         assert!(is_pseudo_fs("cifs"));
+        // Issue 144: network types listed in `is_network_fs` must also be
+        // excluded from auto-indexing by `is_pseudo_fs`.
+        assert!(is_pseudo_fs("smbfs"));
+        assert!(is_pseudo_fs("cephfs"));
+        assert!(is_pseudo_fs("ncpfs"));
+        assert!(is_pseudo_fs("fuse.gocryptfs"));
         assert!(is_network_fs("nfs4"));
         assert!(is_network_fs("cifs"));
+        assert!(is_network_fs("smbfs"));
+        assert!(is_network_fs("cephfs"));
+        assert!(is_network_fs("ncpfs"));
+        assert!(is_network_fs("fuse.gocryptfs"));
         assert!(is_network_fs("fuse.sshfs"));
         assert!(!is_network_fs("ext4"));
         assert!(!is_network_fs("btrfs"));

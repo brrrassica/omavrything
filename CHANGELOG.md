@@ -51,6 +51,14 @@ Notable changes to `omavrything`. The format follows
   snapshot under the mutex and perform the atomic file write after dropping the
   guard, so mount/policy users are not stalled by disk I/O.
 
+- **Search ranking and auto-index exclusion correctness fixes** (issues #143,
+  #144). `Term::find_in_file_path_lower` now takes the minimum across parent,
+  name, and boundary matches, matching `find_in_file_path` so candidate-index
+  ranking cannot prefer a later basename match over an earlier boundary match.
+  `is_pseudo_fs` now delegates its network/remote portion to `is_network_fs`,
+  so `smbfs`, `cephfs`, `ncpfs`, and `fuse.gocryptfs` are excluded from
+  auto-indexing as documented.
+
 ## [0.2.8] — 2026-11-21
 
 ### Fixed

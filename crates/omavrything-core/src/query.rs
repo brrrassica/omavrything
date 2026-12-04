@@ -136,14 +136,23 @@ impl Term {
         let parent_pos = self.find_lower(parent);
         let name_pos = self.find_lower(name);
         let name_match = name_pos.is_some();
-        // The parent precedes the name, so a parent match is the earliest; the
-        // boundary (only reachable for a term containing `/`) precedes the name.
-        let pos = match (parent_pos, name_pos) {
-            (Some(p), _) => p,
-            (None, Some(p)) => parent.len() + sep.len() + p,
-            (None, None) => self.find_boundary(parent, name, sep)?,
-        };
-        Some((pos, name_match))
+        // The earliest match is the minimum across parent, name, AND a boundary
+        // span (only reachable for a term containing `/`), matching
+        // `find_in_file_path`. A boundary match starts before or at the end of
+        // `parent`, and a name match is offset past `parent` + `sep`, so neither
+        // can be assumed to follow a match in `parent` (issue 143).
+        let mut best: Option<usize> = None;
+        if let Some(p) = parent_pos {
+            best = Some(p);
+        }
+        if let Some(p) = name_pos {
+            let pos = parent.len() + sep.len() + p;
+            best = Some(best.map_or(pos, |b| b.min(pos)));
+        }
+        if let Some(pos) = self.find_boundary(parent, name, sep) {
+            best = Some(best.map_or(pos, |b| b.min(pos)));
+        }
+        Some((best?, name_match))
     }
 
     /// The position where this term spans the `parent`/`name` separator, if any.
@@ -411,6 +420,27 @@ mod tests {
         );
         // No match.
         assert_eq!(Term::new("zzz").find_in_file_path(parent, name, b"/"), None);
+    }
+
+    #[test]
+    fn lower_file_path_match_takes_minimum_across_parent_name_and_boundary() {
+        // Issue 143: a term spanning the parent/name boundary can match earlier
+        // than a later match in `name`. `find_in_file_path_lower` must take the
+        // minimum across parent, name, and boundary just like `find_in_file_path`.
+        let parent = b"/home/x";
+        let name = b"yz x/yz.txt";
+        let term = Term::new("x/yz");
+
+        assert_eq!(
+            term.find_in_file_path_lower(parent, name, b"/"),
+            Some((6, true))
+        );
+        // `name_match` still reflects whether the term matched inside `name`.
+        assert_eq!(
+            term.find_in_file_path_lower(parent, name, b"/")
+                .map(|(_, nm)| nm),
+            Some(true)
+        );
     }
 
     #[test]
