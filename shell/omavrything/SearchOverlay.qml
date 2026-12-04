@@ -113,6 +113,13 @@ Item {
   // Set when open() is waiting for socketProbe to resolve the socket path
   // before the Socket is allowed to connect.
   property bool pendingOpen: false
+
+  // Monotonic request sequence. Each sendQuery() increments it and records the
+  // sequence in pendingQuerySeqs; handleResponse() drops responses whose
+  // sequence no longer matches the latest request, so a slow older response
+  // cannot overwrite results for the current query (#142).
+  property int querySeq: 0
+  property var pendingQuerySeqs: []
   // The query mirror is a private channel between the overlay and the bar. It
   // must never live in a world-writable directory: a predictable path under
   // /tmp lets another local user pre-create it as a symlink (the overlay would
@@ -166,6 +173,7 @@ Item {
     root.cursorActive = false
     root.noMatch = false
     root.results = []
+    root.pendingQuerySeqs = []
     displayModel.clear()
     root.writeQuery("")
     if (sock.connected) {
@@ -185,6 +193,8 @@ Item {
   }
 
   function close() {
+    root.pendingOpen = false
+    root.pendingQuerySeqs = []
     root.opened = false
   }
 
@@ -196,6 +206,8 @@ Item {
   }
 
   function dismiss() {
+    root.pendingOpen = false
+    root.pendingQuerySeqs = []
     root.opened = false
     root.settingsOpen = false
     root.writeQuery("")
@@ -307,16 +319,22 @@ Item {
   // in handleResponse().
   function sendQuery() {
     if (!sock.connected) {
+      root.pendingQuerySeqs = []
       root.noMatch = false
       root.results = []
       displayModel.clear()
       return
     }
+    root.querySeq += 1
+    root.pendingQuerySeqs.push(root.querySeq)
     var request = JSON.stringify({ q: root.filterText, limit: root.maxResults })
     sock.write(request + "\n")
   }
 
   function handleResponse(line) {
+    var seq = root.pendingQuerySeqs.length > 0 ? root.pendingQuerySeqs.shift() : -1
+    if (seq !== root.querySeq) return
+
     var response
     try { response = JSON.parse(line) } catch (e) { return }
     if (!response || !Array.isArray(response.results)) return
@@ -534,6 +552,7 @@ Item {
     }
     onConnectionStateChanged: {
       root.daemonAvailable = sock.connected
+      if (!sock.connected) root.pendingQuerySeqs = []
       if (sock.connected && root.opened) root.rebuild()
     }
   }

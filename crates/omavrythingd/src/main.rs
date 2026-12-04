@@ -233,7 +233,13 @@ fn main() {
         }
     };
     if let Err(err) = prepare_socket(&args.socket) {
-        warn!(socket = %args.socket.display(), error = %err, "could not secure socket");
+        error!(
+            socket = %args.socket.display(),
+            error = %err,
+            "could not secure socket"
+        );
+        let _ = std::fs::remove_file(&args.socket);
+        std::process::exit(1);
     }
     info!(socket = %args.socket.display(), "listening");
 
@@ -893,20 +899,29 @@ pub(crate) fn run_ntfs_startup(
     // while the daemon was down has its index entries dropped (B8). A mount
     // that is live again is re-indexed below by the normal partition pass.
     {
-        let mut o = ownership.lock().unwrap_or_else(|e| e.into_inner());
-        if !o.is_empty() {
-            info!(mounts = o.len(), "ntfs: tracked mount ownership");
-        }
-        // B8: a recorded mount that is no longer live had its entries indexed
-        // before the daemon stopped; drop them so the index matches the volume.
-        // `drop_mount_entries` is a no-op for a mount that is live again, which
-        // the partition pass below then re-indexes.
-        for mp in o.mount_points() {
-            ntfs::drop_mount_entries(&index, &mp);
-        }
-        // Prune the state of mounts that are no longer live.
-        if let Err(e) = o.reconcile() {
-            warn!(error = %e, "ntfs: could not persist the reconciled ownership state");
+        let snapshot = {
+            let mut o = ownership.lock().unwrap_or_else(|e| e.into_inner());
+            if !o.is_empty() {
+                info!(mounts = o.len(), "ntfs: tracked mount ownership");
+            }
+            // B8: a recorded mount that is no longer live had its entries indexed
+            // before the daemon stopped; drop them so the index matches the volume.
+            // `drop_mount_entries` is a no-op for a mount that is live again, which
+            // the partition pass below then re-indexes.
+            for mp in o.mount_points() {
+                ntfs::drop_mount_entries(&index, &mp);
+            }
+            // Prune the state of mounts that are no longer live.
+            if o.reconcile() {
+                Some(o.save_snapshot())
+            } else {
+                None
+            }
+        };
+        if let Some((path, body)) = snapshot {
+            if let Err(e) = ntfs::MountOwnership::save_snapshot_to(&path, &body) {
+                warn!(error = %e, "ntfs: could not persist the reconciled ownership state");
+            }
         }
     }
     {
@@ -1057,22 +1072,26 @@ fn run_snapshot(index: Arc<IndexManager>, config: Arc<SharedConfig>, path: PathB
         if index.is_evicted() && !index.has_pending_delta() {
             continue;
         }
-        // Encode and write while holding SNAPSHOT_LOCK, so a concurrent
-        // eviction write cannot interleave with (and overwrite) this write's
-        // bytes (issue 54). `evict()` takes the same lock around its encode and
-        // write, keeping one lock order everywhere. The state write lock is
-        // taken only for the compact and the encode; the write itself runs
-        // without it so a million-record save does not freeze socket searches
-        // for the duration (issue 117).
-        let _guard = SNAPSHOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let ids = index.identities();
-        let bytes = index.with_index_mut(|idx| {
-            idx.compact();
-            snapshot::encode(idx, &ids)
-        });
-        drop(_guard);
-        if let Err(e) = snapshot::write_atomic(&bytes, &path) {
-            error!(error = %e, "snapshot save failed");
+        // Encode under SNAPSHOT_LOCK (snapshot lock before the state lock, as
+        // `evict()` does), but release it before publishing. The state write
+        // lock is held only for the compact and encode, so a million-record
+        // save does not freeze socket searches (issue 117). Capture the
+        // generation with the encoded bytes: an event landing between encode
+        // and write must discard these bytes rather than overwrite a newer
+        // image (issue 133). `write_snapshot_if_current` re-acquires the lock
+        // and re-checks immediately before the write.
+        let (bytes, generation) = {
+            let _guard = SNAPSHOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let ids = index.identities();
+            index.with_index_mut_generation(|idx| {
+                idx.compact();
+                snapshot::encode(idx, &ids)
+            })
+        };
+        match index.write_snapshot_if_current(&bytes, generation, &path) {
+            Ok(true) => {}
+            Ok(false) => debug!("skipping stale snapshot save; the index changed during encode"),
+            Err(e) => error!(error = %e, "snapshot save failed"),
         }
         // The encoded snapshot is a large transient buffer; return its pages.
         drop(bytes);
@@ -1152,21 +1171,21 @@ fn install_shutdown_handler(
             if index.is_loading() {
                 warn!("shutdown during startup; snapshot not written");
             } else {
-                // Encode while holding SNAPSHOT_LOCK, then release it before
-                // the write: the fixed temp path requires concurrent writers
-                // to serialize around the encode (issue 54), but holding the
-                // lock across `write_atomic`'s temp write, two `fsync`s, and
-                // rename would stall a concurrent evictor for the duration of
-                // the shutdown I/O (issue 122). This matches `run_snapshot`'s
-                // lock scope; the state write lock inside `index.encode()`
-                // covers only the encode.
-                let bytes;
+                // Encode under SNAPSHOT_LOCK (snapshot lock before the state
+                // lock, as `evict()` does), then release it. Capture the
+                // generation inside the lock so an event between encode and
+                // publication discards the stale bytes instead of hiding a
+                // newer image behind a checksum-valid write (issue 133).
+                // `write_snapshot_if_current` re-acquires the lock and
+                // re-checks immediately before writing.
+                let (bytes, generation);
                 {
                     let _guard = SNAPSHOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                    bytes = index.encode();
+                    (bytes, generation) = index.encode_with_generation();
                 }
-                match snapshot::write_atomic(&bytes, path) {
-                    Ok(()) => info!(path = %path.display(), "snapshot written"),
+                match index.write_snapshot_if_current(&bytes, generation, path) {
+                    Ok(true) => info!(path = %path.display(), "snapshot written"),
+                    Ok(false) => debug!("skipping stale shutdown snapshot; the index changed"),
                     Err(e) => error!(error = %e, "snapshot save failed"),
                 }
                 drop(bytes);

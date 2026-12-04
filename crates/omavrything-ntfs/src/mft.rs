@@ -175,7 +175,7 @@ pub fn parse_record(bytes: &[u8], number: u64) -> Option<MftRecord> {
                     let run_off =
                         u16::from_le_bytes([bytes[off + 0x20], bytes[off + 0x21]]) as usize;
                     if run_off >= 0x40 && off + run_off < off + alen {
-                        data_runs = parse_data_runs(&bytes[off + run_off..off + alen]);
+                        data_runs = parse_data_runs(&bytes[off + run_off..off + alen])?;
                     }
                 }
             } else if let Some(value) = resident_value(bytes, off, alen) {
@@ -277,7 +277,11 @@ pub fn parse_file_name(value: &[u8]) -> Option<FileName> {
 }
 
 /// Decode a non-resident attribute's data runs into `(start_lcn, cluster_count)`.
-pub fn parse_data_runs(bytes: &[u8]) -> Vec<(u64, u64)> {
+///
+/// Returns `None` when a run is corrupt: a negative LCN after sign-extension, or
+/// an overflowed LCN-to-bytes calculation would make the reader seek to an
+/// arbitrary offset or loop forever. Zero-length runs are skipped.
+pub fn parse_data_runs(bytes: &[u8]) -> Option<Vec<(u64, u64)>> {
     let mut runs = Vec::new();
     let mut i = 0usize;
     let mut prev_lcn: i64 = 0;
@@ -290,7 +294,7 @@ pub fn parse_data_runs(bytes: &[u8]) -> Vec<(u64, u64)> {
         let len_size = (header & 0x0F) as usize;
         let off_size = (header >> 4) as usize;
         if len_size == 0 || len_size > 8 || off_size > 8 || i + len_size + off_size > bytes.len() {
-            break;
+            return None;
         }
         let mut len = 0u64;
         for j in 0..len_size {
@@ -307,10 +311,16 @@ pub fn parse_data_runs(bytes: &[u8]) -> Vec<(u64, u64)> {
             off = (off << shift) >> shift;
         }
         i += off_size;
-        prev_lcn += off;
+        prev_lcn = prev_lcn.checked_add(off)?;
+        if prev_lcn < 0 {
+            return None;
+        }
+        if len == 0 {
+            continue;
+        }
         runs.push((prev_lcn as u64, len));
     }
-    runs
+    Some(runs)
 }
 
 /// Convert an NTFS timestamp (100 ns ticks since 1601-01-01) to Unix seconds.
@@ -326,28 +336,41 @@ mod tests {
     #[test]
     fn decodes_data_runs() {
         // One run: length 8 clusters, offset +4.
-        let runs = parse_data_runs(&[0x11, 0x08, 0x04, 0x00]);
+        let runs = parse_data_runs(&[0x11, 0x08, 0x04, 0x00]).unwrap();
         assert_eq!(runs, vec![(4, 8)]);
 
         // Two runs: (4, 8) then (20, 2) via a relative offset of +16.
-        let runs = parse_data_runs(&[0x11, 0x08, 0x04, 0x11, 0x02, 0x10, 0x00]);
+        let runs = parse_data_runs(&[0x11, 0x08, 0x04, 0x11, 0x02, 0x10, 0x00]).unwrap();
         assert_eq!(runs, vec![(4, 8), (20, 2)]);
     }
 
     #[test]
     fn decodes_negative_run_offsets() {
         // A run at LCN 100 then a sparse/backward run at LCN 90 (offset -10).
-        let runs = parse_data_runs(&[0x11, 0x01, 0x64, 0x11, 0x01, 0xF6, 0x00]);
+        let runs = parse_data_runs(&[0x11, 0x01, 0x64, 0x11, 0x01, 0xF6, 0x00]).unwrap();
         assert_eq!(runs, vec![(100, 1), (90, 1)]);
     }
 
     #[test]
     fn rejects_oversized_run_list_fields() {
         // len_size = 1, off_size = 9: the offset field would shift by 64.
-        assert!(parse_data_runs(&[0x91, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0]).is_empty());
+        assert!(parse_data_runs(&[0x91, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0]).is_none());
 
         // len_size = 9, off_size = 1: the length field would shift by 64.
-        assert!(parse_data_runs(&[0x19, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0x04, 0]).is_empty());
+        assert!(parse_data_runs(&[0x19, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0x04, 0]).is_none());
+    }
+
+    #[test]
+    fn rejects_negative_lcn_and_skips_zero_length_runs() {
+        // Issue 140: a negative LCN after sign-extension must reject the whole
+        // run list; a zero-length run must be skipped, not pushed as a
+        // zero-byte entry that makes the MFT reader loop forever.
+        let negative_lcn = [0x11, 0x01, 0xF6, 0x00];
+        assert!(parse_data_runs(&negative_lcn).is_none());
+
+        let zero_length_then_valid = [0x11, 0x00, 0x04, 0x11, 0x08, 0x02, 0x00];
+        let runs = parse_data_runs(&zero_length_then_valid).unwrap();
+        assert_eq!(runs, vec![(6, 8)]);
     }
 
     #[test]

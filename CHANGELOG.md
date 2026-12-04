@@ -6,6 +6,71 @@ Notable changes to `omavrything`. The format follows
 
 ## [Unreleased]
 
+## [0.2.9] — 2026-12-04
+
+### Fixed
+
+- **Upgrades and release generation no longer destroy the last good copy before
+  the replacement exists** (issues #130, #134, #135, #137). `install.sh` stages
+  the shared/plugin/docs trees and swaps them into place only after every new
+  file is ready, removing obsolete files afterwards. `package-release.sh` builds
+  and verifies the zip under a temp name before replacing the published
+  archive, and `checksums-add.sh` writes `archive-inputs.txt` via temp-then-
+  rename. A failed install, missing `zip`, failed reproducibility check, or
+  failed archive-input listing now leaves the previous artifact intact.
+
+- **A corrupt or racing snapshot no longer crashes the daemon or loses live
+  changes** (issues #129, #133, #136). Materializing an evicted image that can
+  no longer be parsed now logs the corruption and recovers via the `.prev`
+  snapshot fallback (or an empty index) instead of panicking. The evicted fast
+  path skips records with out-of-range parents or path ranges, so a corrupted
+  mmap drops the affected event. Periodic and shutdown saves now pair encoded
+  bytes with the mutation generation and discard them if the index changed
+  before publication, so a checksum-valid stale snapshot cannot hide a newer
+  image behind the `.prev` fallback.
+
+- **The search overlay no longer reopens after dismiss or shows stale results**
+  (issues #141, #142). `close()` and `dismiss()` now clear the pending socket
+  probe so a late daemon-discovery response cannot reopen a dismissed overlay.
+  Search responses are tagged with a monotonic request sequence and stale
+  responses are dropped, so a slow older query cannot overwrite the current
+  results.
+
+- **Defensive correctness fixes for watcher, NTFS parsing, and materialization**
+  (issues #138, #139, #140). A panicking materialization thread now clears the
+  `materializing` latch before unwinding so an evicted index cannot stay stuck
+  in `loading`. Directory renames remap pending inotify move cookies, preventing
+  stale child-rename paths from desyncing the index. NTFS data runs reject
+  negative LCNs, skip zero-length runs, and use checked arithmetic in the MFT
+  reader to avoid hangs or bogus seeks on corrupt metadata.
+
+- **State persistence no longer races, diverges, or stalls on disk I/O**
+  (issues #145, #146, #147). `FileConfig::save` writes through a unique temp
+  file so concurrent savers cannot collide on a fixed name. `remember_volume`
+  and `forget_volume` serialize state saves and only apply in-memory mutations
+  after a successful write, and D-Bus callers log persistence failures instead
+  of silently discarding them. `MountOwnership` and `NtfsPolicy` capture a
+  snapshot under the mutex and perform the atomic file write after dropping the
+  guard, so mount/policy users are not stalled by disk I/O.
+
+- **Search ranking and auto-index exclusion correctness fixes** (issues #143,
+  #144). `Term::find_in_file_path_lower` now takes the minimum across parent,
+  name, and boundary matches, matching `find_in_file_path` so candidate-index
+  ranking cannot prefer a later basename match over an earlier boundary match.
+  `is_pseudo_fs` now delegates its network/remote portion to `is_network_fs`,
+  so `smbfs`, `cephfs`, `ncpfs`, and `fuse.gocryptfs` are excluded from
+  auto-indexing as documented.
+
+- **Volume probe admission is bounded before any blocking task is submitted**
+  (marketplace verification finding, 2026-12-02). The D-Bus `ListVolumes`
+  handler used to spawn a blocking task for every request and only then learn,
+  inside the pool, that the request should have been served from the cache or
+  rejected as busy, so a request burst queued one blocking job per call. It now
+  decides admission (fresh cache, join the in-flight probe, or busy) while
+  still holding the probe-state lock, and only admitted callers submit a
+  blocking task — at most one probe runner plus a bounded number of waiters.
+  A cancelled waiter releases its slot via a guard instead of leaking capacity.
+
 ## [0.2.8] — 2026-11-21
 
 ### Fixed

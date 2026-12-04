@@ -68,6 +68,10 @@ pub struct SharedConfig {
     ntfs_remount_readonly: RwLock<HashSet<String>>,
     state: RwLock<FileConfig>,
     state_path: Option<PathBuf>,
+    /// Serializes writes to the state config file so concurrent savers cannot
+    /// overwrite each other's persisted changes (issue 145/146). Held only
+    /// around the file save, never together with `state`.
+    state_save: Mutex<()>,
 }
 
 impl SharedConfig {
@@ -91,6 +95,7 @@ impl SharedConfig {
             candidate_index: AtomicBool::new(init.candidate_index),
             state: RwLock::new(init.state),
             state_path: init.state_path,
+            state_save: Mutex::new(()),
         }
     }
 
@@ -233,19 +238,25 @@ impl SharedConfig {
         let Some(path) = &self.state_path else {
             return Ok(());
         };
+        let _save = self.state_save.lock().unwrap_or_else(|e| e.into_inner());
         let snapshot = {
-            let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-            let volumes = state.volumes.get_or_insert_with(Vec::new);
+            let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+            let mut snapshot = state.clone();
+            let volumes = snapshot.volumes.get_or_insert_with(Vec::new);
             if !volumes.iter().any(|v| v == device) {
                 volumes.push(device.to_string());
             }
-            state.clone()
+            snapshot
         };
-        // Save the clone outside the lock (issue 123): `save` performs
-        // `create_dir_all`, a temp-file write, `sync_all`, and `rename`, and
-        // holding the config write lock across that disk I/O would stall every
-        // concurrent config reader and writer on slow storage.
-        snapshot.save(path)
+        // Save outside the state lock (issue 123), but serialized with other
+        // state saves so concurrent writers cannot lose each other's updates
+        // (issue 145). Only apply the mutation in memory after a successful save
+        // so a disk-full or temp-file failure does not leave memory and disk
+        // diverged (issue 146).
+        snapshot.save(path)?;
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        state.volumes = snapshot.volumes;
+        Ok(())
     }
 
     /// Forget an unmounted device in the state config.
@@ -253,15 +264,21 @@ impl SharedConfig {
         let Some(path) = &self.state_path else {
             return Ok(());
         };
+        let _save = self.state_save.lock().unwrap_or_else(|e| e.into_inner());
         let snapshot = {
-            let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-            if let Some(volumes) = &mut state.volumes {
+            let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+            let mut snapshot = state.clone();
+            if let Some(volumes) = &mut snapshot.volumes {
                 volumes.retain(|v| v != device);
             }
-            state.clone()
+            snapshot
         };
-        // Save outside the lock, as in `remember_volume` (issue 123).
-        snapshot.save(path)
+        // Save outside the state lock (issue 123), serialized (issue 145), and
+        // only apply after a successful save (issue 146).
+        snapshot.save(path)?;
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        state.volumes = snapshot.volumes;
+        Ok(())
     }
 
     /// Apply a configuration change and persist it. Returns an error for
@@ -338,13 +355,21 @@ impl SharedConfig {
         let Some(path) = &self.state_path else {
             return Ok(());
         };
+        let _save = self.state_save.lock().unwrap_or_else(|e| e.into_inner());
         let snapshot = {
-            let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-            state.set(key, value)?;
-            state.clone()
+            let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+            let mut snapshot = state.clone();
+            snapshot.set(key, value)?;
+            snapshot
         };
-        // Save outside the lock, as in `remember_volume` (issue 123).
-        snapshot.save(path)
+        // Save outside the state lock (issue 123) and serialized with other
+        // state saves (issue 145). Only apply to the persisted in-memory state
+        // after a successful save so a disk failure does not leave it diverged
+        // from the file on disk (issue 146 class).
+        snapshot.save(path)?;
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        state.set(key, value)?;
+        Ok(())
     }
 
     /// The configuration as a string map, for `GetConfig`.

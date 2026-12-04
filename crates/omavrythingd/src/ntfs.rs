@@ -585,9 +585,15 @@ pub fn unmount_all_private() {
         mounts = ?owned,
         "ntfs: unmounting daemon-created private mounts"
     );
+    let mut dirty = false;
     for mount_point in &owned {
         if unmount_mount_point(mount_point) {
-            let _ = ownership.forget(mount_point);
+            dirty |= ownership.forget(mount_point);
+        }
+    }
+    if dirty {
+        if let Err(e) = ownership.save() {
+            warn!(error = %e, "ntfs: could not persist mount ownership");
         }
     }
 }
@@ -654,40 +660,34 @@ impl MountOwnership {
         self.entries.is_empty()
     }
 
-    /// Record `mount_point` with `owned`, pruning entries for mount points
-    /// that are no longer live, and persist atomically.
-    pub fn record(&mut self, mount_point: &Path, owned: bool) -> io::Result<()> {
+    /// Record `mount_point` with `owned`. Does not persist; call
+    /// [`Self::save`] or persist a [`Self::save_snapshot`] outside any mutex.
+    pub fn record(&mut self, mount_point: &Path, owned: bool) {
         self.entries.insert(mount_point.to_path_buf(), owned);
-        self.save()
     }
 
-    /// Drop the entry for `mount_point` and persist.
-    pub fn forget(&mut self, mount_point: &Path) -> io::Result<()> {
-        if self.entries.remove(mount_point).is_some() {
-            self.save()?;
-        }
-        Ok(())
+    /// Drop the entry for `mount_point`. Returns `true` if the state changed.
+    pub fn forget(&mut self, mount_point: &Path) -> bool {
+        self.entries.remove(mount_point).is_some()
     }
 
     /// Prune entries whose mount point is no longer live in `/proc/mounts`
-    /// (a mount that disappeared while the daemon was down) and persist.
-    pub fn reconcile(&mut self) -> io::Result<()> {
+    /// (a mount that disappeared while the daemon was down). Returns `true` if
+    /// the state changed.
+    pub fn reconcile(&mut self) -> bool {
         let live: HashSet<PathBuf> = private_mounts()
             .into_iter()
             .chain(existing_mount_points_anywhere())
             .collect();
         let before = self.entries.len();
         self.entries.retain(|mp, _| live.contains(mp));
-        if self.entries.len() != before {
-            self.save()?;
-        }
-        Ok(())
+        self.entries.len() != before
     }
 
-    fn save(&self) -> io::Result<()> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+    /// Serialize the state for an atomic write. Capture this under the mutex,
+    /// drop the guard, then pass it to [`Self::save_snapshot`] so disk I/O does
+    /// not stall other ownership users (issue 147).
+    pub fn save_snapshot(&self) -> (PathBuf, String) {
         let mut lines: Vec<String> = self
             .entries
             .iter()
@@ -698,10 +698,24 @@ impl MountOwnership {
         if !body.is_empty() {
             body.push('\n');
         }
+        (self.path.clone(), body)
+    }
+
+    /// Atomically write a previously captured snapshot.
+    pub fn save_snapshot_to(path: &Path, body: &str) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
         // Atomic write: a crash mid-write leaves the previous state intact.
-        let tmp = self.path.with_extension("state.tmp");
+        let tmp = path.with_extension("state.tmp");
         std::fs::write(&tmp, body.as_bytes())?;
-        std::fs::rename(&tmp, &self.path)
+        std::fs::rename(tmp, path)
+    }
+
+    /// Persist the current state atomically.
+    pub fn save(&self) -> io::Result<()> {
+        let (path, body) = self.save_snapshot();
+        Self::save_snapshot_to(&path, &body)
     }
 }
 
@@ -814,8 +828,19 @@ pub fn run_hotplug_monitor(
                 continue;
             }
             drop_mount_entries(index.as_ref(), &mount_point);
-            let mut o = ownership.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = o.forget(&mount_point);
+            let snapshot = {
+                let mut o = ownership.lock().unwrap_or_else(|e| e.into_inner());
+                if o.forget(&mount_point) {
+                    Some(o.save_snapshot())
+                } else {
+                    None
+                }
+            };
+            if let Some((path, body)) = snapshot {
+                if let Err(e) = MountOwnership::save_snapshot_to(&path, &body) {
+                    warn!(error = %e, "ntfs: could not persist mount ownership");
+                }
+            }
         }
 
         // Mount and index a remembered partition that appeared.
@@ -1057,11 +1082,13 @@ pub fn mount_index_and_remember_with_ownership(
     // under PRIVATE_MOUNT_ROOT was created by the daemon; anything else
     // (udisks2, a pre-existing mount) is not ours to unmount.
     let owned = mount_point.starts_with(PRIVATE_MOUNT_ROOT);
-    {
+    let snapshot = {
         let mut o = ownership.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(e) = o.record(&mount_point, owned) {
-            warn!(error = %e, "ntfs: could not persist mount ownership");
-        }
+        o.record(&mount_point, owned);
+        o.save_snapshot()
+    };
+    if let Err(e) = MountOwnership::save_snapshot_to(&snapshot.0, &snapshot.1) {
+        warn!(error = %e, "ntfs: could not persist mount ownership");
     }
     info!(
         device = %partition.device.display(),
@@ -1079,8 +1106,19 @@ pub fn mount_index_and_remember_with_ownership(
     };
     index.with_index_mut(|idx| apply_entries(idx, &mount_point, &entries));
     if let Some(uuid) = &partition.uuid {
-        let mut p = policy.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = p.remember(uuid);
+        let snapshot = {
+            let mut p = policy.lock().unwrap_or_else(|e| e.into_inner());
+            if p.remember(uuid) {
+                Some(p.save_snapshot())
+            } else {
+                None
+            }
+        };
+        if let Some((path, body)) = snapshot {
+            if let Err(e) = NtfsPolicy::save_snapshot_to(&path, &body) {
+                warn!(error = %e, "ntfs: could not persist NTFS policy");
+            }
+        }
     }
     Ok(mount_point)
 }
@@ -1123,30 +1161,37 @@ impl NtfsPolicy {
         self.known.is_empty()
     }
 
-    /// Remember a partition and persist the policy.
-    pub fn remember(&mut self, uuid: &str) -> io::Result<()> {
-        if self.known.insert(uuid.to_string()) {
-            self.save()?;
-        }
-        Ok(())
+    /// Remember a partition. Returns `true` if the state changed. Does not
+    /// persist; call [`Self::save`] or persist a [`Self::save_snapshot`]
+    /// outside any mutex (issue 147).
+    pub fn remember(&mut self, uuid: &str) -> bool {
+        self.known.insert(uuid.to_string())
     }
 
-    fn save(&self) -> io::Result<()> {
-        // B7: serialize writers and write atomically (temp file + rename), so a
-        // crash mid-write leaves the previous policy intact.
-        let _guard = POLICY_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+    /// Serialize the state for an atomic write. Capture this under the mutex,
+    /// drop the guard, then pass it to [`Self::save_snapshot_to`] so disk I/O
+    /// does not stall other policy users (issue 147).
+    pub fn save_snapshot(&self) -> (PathBuf, String) {
         let mut text: Vec<&str> = self.known.iter().map(String::as_str).collect();
         text.sort_unstable();
         let mut body = text.join("\n");
         if !body.is_empty() {
             body.push('\n');
         }
-        let tmp = self.path.with_extension("state.tmp");
+        (self.path.clone(), body)
+    }
+
+    /// Atomically write a previously captured snapshot.
+    pub fn save_snapshot_to(path: &Path, body: &str) -> io::Result<()> {
+        // B7: serialize writers and write atomically (temp file + rename), so a
+        // crash mid-write leaves the previous policy intact.
+        let _guard = POLICY_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("state.tmp");
         std::fs::write(&tmp, body.as_bytes())?;
-        std::fs::rename(&tmp, &self.path)
+        std::fs::rename(tmp, path)
     }
 }
 
@@ -1419,8 +1464,9 @@ mod tests {
 
         let mut o = MountOwnership::load(path.clone());
         assert!(o.is_empty());
-        o.record(owned_mp, true).unwrap();
-        o.record(preexisting_mp, false).unwrap();
+        o.record(owned_mp, true);
+        o.record(preexisting_mp, false);
+        o.save().unwrap();
         assert!(o.is_owned(owned_mp));
         assert!(!o.is_owned(preexisting_mp));
         assert_eq!(o.len(), 2);
@@ -1433,7 +1479,7 @@ mod tests {
         // Reconcile prunes entries whose mount point is not live. Neither
         // simulated path is mounted in this environment, so both go.
         let mut reloaded = reloaded;
-        reloaded.reconcile().unwrap();
+        assert!(reloaded.reconcile());
         assert!(reloaded.is_empty(), "unmounted entries must be pruned");
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1450,7 +1496,8 @@ mod tests {
         let path = dir.join("mounts.state");
 
         let mut o = MountOwnership::load(path.clone());
-        o.record(Path::new("/mp/a"), true).unwrap();
+        o.record(Path::new("/mp/a"), true);
+        o.save().unwrap();
         let good = std::fs::read_to_string(&path).unwrap();
 
         // A leftover temp file from a crash must not be read as state.
@@ -1472,8 +1519,10 @@ mod tests {
         let path = dir.join("mounts.state");
 
         let mut o = MountOwnership::load(path.clone());
-        o.record(Path::new("/mp/a"), true).unwrap();
-        o.forget(Path::new("/mp/a")).unwrap();
+        o.record(Path::new("/mp/a"), true);
+        o.save().unwrap();
+        assert!(o.forget(Path::new("/mp/a")));
+        o.save().unwrap();
         assert!(o.is_empty());
         assert!(MountOwnership::load(path).is_empty());
 
@@ -1546,7 +1595,9 @@ mod tests {
         let mut policy = NtfsPolicy::load(path.clone());
         assert!(policy.is_empty());
         assert!(!policy.is_known("AAAA-BBBB"));
-        policy.remember("AAAA-BBBB").unwrap();
+        assert!(policy.remember("AAAA-BBBB"));
+        let (path, body) = policy.save_snapshot();
+        NtfsPolicy::save_snapshot_to(&path, &body).unwrap();
         assert!(policy.is_known("AAAA-BBBB"));
 
         // A fresh load sees the persisted UUID.
@@ -1568,7 +1619,9 @@ mod tests {
         let path = dir.join("ntfs.state");
 
         let mut policy = NtfsPolicy::load(path.clone());
-        policy.remember("AAAA-BBBB").unwrap();
+        assert!(policy.remember("AAAA-BBBB"));
+        let (snapshot_path, body) = policy.save_snapshot();
+        NtfsPolicy::save_snapshot_to(&snapshot_path, &body).unwrap();
         let good = std::fs::read_to_string(&path).unwrap();
 
         // A leftover temp file from a crash must not be read as state.

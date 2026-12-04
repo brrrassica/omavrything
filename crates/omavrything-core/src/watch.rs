@@ -209,6 +209,13 @@ impl Watcher {
                 *dir = to.join(rest);
             }
         }
+        for (pending_path, _) in self.pending_moves.values_mut() {
+            if pending_path == from {
+                *pending_path = to.to_path_buf();
+            } else if let Ok(rest) = pending_path.strip_prefix(from) {
+                *pending_path = to.join(rest);
+            }
+        }
     }
 
     /// Drop the path mappings and kernel watches for a subtree that left the
@@ -653,6 +660,56 @@ mod tests {
             created.is_some(),
             "expected a Created event under the new path"
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn remap_subtree_rewrites_pending_moves() {
+        // Issue 139: a directory rename remaps watch descriptors, but a child
+        // MOVED_FROM already queued in pending_moves kept its stale old path.
+        // When the child's MOVED_TO paired later, the watcher emitted a rename
+        // from the old directory, desyncing the index.
+        let base = std::env::temp_dir().join(format!(
+            "omavrything-watch-remap-pending-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let mut watcher = Watcher::new().unwrap();
+        watcher.watch_dir(&base).unwrap();
+
+        let old_dir = base.join("old");
+        let new_dir = base.join("new");
+        let at = Instant::now();
+        watcher
+            .pending_moves
+            .insert(1, (old_dir.join("child.txt"), at));
+        watcher
+            .pending_moves
+            .insert(2, (old_dir.join("nested/deep.txt"), at));
+        watcher.pending_moves.insert(3, (old_dir.clone(), at));
+        watcher
+            .pending_moves
+            .insert(4, (base.join("other/file.txt"), at));
+
+        watcher.remap_subtree(&old_dir, &new_dir);
+
+        assert_eq!(
+            watcher.pending_moves.get(&1).unwrap().0,
+            new_dir.join("child.txt")
+        );
+        assert_eq!(
+            watcher.pending_moves.get(&2).unwrap().0,
+            new_dir.join("nested/deep.txt")
+        );
+        assert_eq!(watcher.pending_moves.get(&3).unwrap().0, new_dir);
+        assert_eq!(
+            watcher.pending_moves.get(&4).unwrap().0,
+            base.join("other/file.txt")
+        );
+        assert_eq!(watcher.pending_moves.get(&1).unwrap().1, at);
 
         let _ = fs::remove_dir_all(&base);
     }

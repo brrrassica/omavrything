@@ -258,20 +258,39 @@ impl Manager {
     /// NTFS volumes are omitted while NTFS support is disabled, matching the
     /// detection gate. Read-only and callable by every local UID, so the
     /// underlying `blkid` probe is coalesced into one shared, cached, bounded
-    /// probe (see [`volumes::shared_block_volumes`]): a local burst joins the
+    /// probe (see [`volumes::admit_block_volumes`]): a local burst joins the
     /// in-flight probe or is told the daemon is busy, instead of starting one
-    /// blocking job and one child per call.
+    /// blocking job and one child per call. Crucially, admission (cache hit,
+    /// join, or busy) is decided by [`volumes::admit_block_volumes`] **before**
+    /// any blocking task is submitted, so a request burst can queue at most
+    /// one runner plus a bounded number of waiter tasks --
+    /// never one blocking job per call (marketplace finding, 2026-12-02).
     async fn list_volumes(&self) -> zbus::fdo::Result<Vec<HashMap<String, String>>> {
         let ntfs_enabled = self.config.ntfs();
-        let probe = tokio::task::spawn_blocking(volumes::shared_block_volumes)
-            .await
-            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
-        let detected = match probe {
-            volumes::VolumesProbe::Ready(volumes) => volumes,
-            volumes::VolumesProbe::Busy => {
+        let detected = match volumes::admit_block_volumes() {
+            volumes::ProbeAdmission::Ready(volumes) => volumes,
+            volumes::ProbeAdmission::Busy => {
                 return Err(zbus::fdo::Error::LimitsExceeded(
                     "volume probe already in flight; retry shortly".into(),
                 ));
+            }
+            volumes::ProbeAdmission::Runner => {
+                tokio::task::spawn_blocking(volumes::run_block_volumes_probe)
+                    .await
+                    .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?
+            }
+            volumes::ProbeAdmission::Waiter(guard) => {
+                match tokio::task::spawn_blocking(|| volumes::wait_shared_probe(guard))
+                    .await
+                    .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?
+                {
+                    volumes::VolumesProbe::Ready(volumes) => volumes,
+                    volumes::VolumesProbe::Busy => {
+                        return Err(zbus::fdo::Error::LimitsExceeded(
+                            "volume probe wait timed out; retry shortly".into(),
+                        ));
+                    }
+                }
             }
         };
         let list = detected
@@ -347,7 +366,9 @@ impl Manager {
             self.index.touch();
             let entries = self.index.len() as u64;
             let _ = self.events.send(IndexEvent::Changed { entries });
-            let _ = self.config.remember_volume(&device.to_string_lossy());
+            if let Err(e) = self.config.remember_volume(&device.to_string_lossy()) {
+                warn!(device = %device.display(), error = %e, "failed to persist remembered volume");
+            }
             return Ok(mount_point.display().to_string());
         }
 
@@ -372,7 +393,9 @@ impl Manager {
             &mount_point.display().to_string(),
         )
         .await?;
-        let _ = self.config.remember_volume(&device.to_string_lossy());
+        if let Err(e) = self.config.remember_volume(&device.to_string_lossy()) {
+            warn!(device = %device.display(), error = %e, "failed to persist remembered volume");
+        }
         Ok(mount_point.display().to_string())
     }
 
@@ -405,7 +428,9 @@ impl Manager {
 
         let entries = self.index.len() as u64;
         let _ = self.events.send(IndexEvent::Changed { entries });
-        let _ = self.config.remember_volume(&device.to_string_lossy());
+        if let Err(e) = self.config.remember_volume(&device.to_string_lossy()) {
+            warn!(device = %device.display(), error = %e, "failed to persist remembered volume");
+        }
         Ok(mount_point.display().to_string())
     }
 
@@ -433,8 +458,14 @@ impl Manager {
             .with_index_mut(|idx| idx.remove_root(&mount_point));
         self.index.touch();
         let mut ownership = ntfs::MountOwnership::load(ntfs::default_ownership_path());
-        let _ = ownership.forget(&mount_point);
-        let _ = self.config.forget_volume(&device.to_string_lossy());
+        if ownership.forget(&mount_point) {
+            if let Err(e) = ownership.save() {
+                warn!(mount_point = %mount_point.display(), error = %e, "failed to persist mount ownership");
+            }
+        }
+        if let Err(e) = self.config.forget_volume(&device.to_string_lossy()) {
+            warn!(device = %device.display(), error = %e, "failed to persist forgotten volume");
+        }
         let entries = self.index.len() as u64;
         let _ = self.events.send(IndexEvent::Changed { entries });
         Ok(())

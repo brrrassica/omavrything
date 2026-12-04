@@ -13,8 +13,11 @@
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
+
+static SAVE_NONCE: AtomicU64 = AtomicU64::new(0);
 
 use crate::logging::LogLevel;
 
@@ -242,25 +245,36 @@ impl FileConfig {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
         }
-        let tmp = path.with_extension("toml.tmp");
+        // Each saver gets its own temp name so concurrent saves (e.g. simultaneous
+        // D-Bus handlers persisting outside the config state lock, issue 123) do
+        // not collide on a single fixed tmp path (issue 145). `open_private`
+        // refuses to write through a pre-existing inode, so a unique name also
+        // means no leftover from another writer is ever removed.
+        let nonce = SAVE_NONCE.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("toml.tmp.{}.{}", std::process::id(), nonce));
         // An existing config keeps its mode; a new one is owner-only, since the
         // state config records the indexed roots and exclusions.
         let mode = std::fs::metadata(path)
             .map(|m| m.permissions().mode() & 0o777)
             .unwrap_or(0o600);
-        // The temp file carries its final mode from the moment it exists, rather
-        // than being written and tightened afterwards: another local process could
-        // otherwise open it while it was still `0666 & ~umask` and keep read access
-        // to the document through its descriptor. See `private_file`.
-        {
+        let result = (|| {
+            // The temp file carries its final mode from the moment it exists, rather
+            // than being written and tightened afterwards: another local process could
+            // otherwise open it while it was still `0666 & ~umask` and keep read access
+            // to the document through its descriptor. See `private_file`.
             let mut file = omavrything_core::private_file::open_private(&tmp, mode)
                 .map_err(|e| format!("cannot create {}: {e}", tmp.display()))?;
             file.write_all(text.as_bytes())
                 .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
             file.sync_all()
                 .map_err(|e| format!("cannot flush {}: {e}", tmp.display()))?;
+            std::fs::rename(&tmp, path)
+                .map_err(|e| format!("cannot replace {}: {e}", path.display()))
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
-        std::fs::rename(&tmp, path).map_err(|e| format!("cannot replace {}: {e}", path.display()))
+        result
     }
 }
 
@@ -410,6 +424,31 @@ candidate_index = false
         assert_eq!(reloaded.background_opacity, Some(0.4));
         // Unset keys are omitted, not written as null.
         assert!(reloaded.roots.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_saves_do_not_collide_on_the_temp_file() {
+        // Issue 145: saves use a per-writer temp name, so two concurrent saves to
+        // the same path cannot lose one to a fixed-name create_new collision.
+        let dir = temp_dir("save-concurrent");
+        let path = dir.join("state.toml");
+        let mut handles = Vec::new();
+        for i in 0..8u64 {
+            let path = path.clone();
+            handles.push(std::thread::spawn(move || {
+                let config = FileConfig {
+                    scan_interval: Some(60 + i),
+                    ..Default::default()
+                };
+                config.save(&path)
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap().unwrap();
+        }
+        let reloaded = FileConfig::load(&path).unwrap();
+        assert!(reloaded.scan_interval.is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

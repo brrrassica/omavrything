@@ -96,12 +96,25 @@ impl<R: Read + Seek> NtfsVolume<R> {
     fn read_mft_record(&mut self, number: u64) -> io::Result<Option<Vec<u8>>> {
         let record_size = self.record_size;
         let cluster = self.boot.cluster_size();
-        let mut target = number * record_size;
+        let mut target = number.checked_mul(record_size).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "MFT record offset overflow")
+        })?;
         for &(lcn, len) in &self.mft_runs {
-            let run_bytes = len * cluster;
+            let run_bytes = len.checked_mul(cluster).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "MFT run length overflow")
+            })?;
+            if run_bytes == 0 {
+                continue;
+            }
             if target < run_bytes {
+                let offset = lcn
+                    .checked_mul(cluster)
+                    .and_then(|v| v.checked_add(target))
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "MFT read offset overflow")
+                    })?;
                 let mut rec = vec![0u8; record_size as usize];
-                self.reader.seek(SeekFrom::Start(lcn * cluster + target))?;
+                self.reader.seek(SeekFrom::Start(offset))?;
                 self.reader.read_exact(&mut rec)?;
                 return Ok(Some(rec));
             }
@@ -150,13 +163,24 @@ impl<R: Read + Seek> NtfsVolume<R> {
         let mut buf: Vec<u8> = Vec::new();
         let mut number: u64 = 0;
         for &(lcn, len) in &self.mft_runs {
-            let run_bytes = len * cluster;
+            let run_bytes = len.checked_mul(cluster).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "MFT run length overflow")
+            })?;
+            if run_bytes == 0 {
+                continue;
+            }
+            let run_base = lcn.checked_mul(cluster).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "MFT run offset overflow")
+            })?;
             let mut run_pos: u64 = 0;
             while run_pos < run_bytes {
                 let want = (run_bytes - run_pos).min(chunk_bytes as u64) as usize;
                 let carry = buf.len();
                 buf.resize(carry + want, 0);
-                self.reader.seek(SeekFrom::Start(lcn * cluster + run_pos))?;
+                let offset = run_base.checked_add(run_pos).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "MFT read offset overflow")
+                })?;
+                self.reader.seek(SeekFrom::Start(offset))?;
                 self.reader.read_exact(&mut buf[carry..])?;
 
                 let mut pos = 0;

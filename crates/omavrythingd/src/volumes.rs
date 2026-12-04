@@ -152,65 +152,102 @@ static PROBE_STATE: Mutex<ProbeState> = Mutex::new(ProbeState {
 });
 static PROBE_DONE: Condvar = Condvar::new();
 
-/// Enumerate volumes through a **single** shared, cached, bounded probe.
+/// The admission decision for one `ListVolumes` request, made **before** any
+/// blocking task is submitted (marketplace finding, 2026-12-02: the D-Bus
+/// handler used to call `spawn_blocking` first and only then discover that the
+/// request should have been served from the cache or rejected as busy, so a
+/// request burst queued one blocking job per call).
+///
+/// The caller must act on the variant without ever spawning a blocking task
+/// for `Ready` or `Busy`, and with at most one blocking task per admitted
+/// caller for `Runner`/`Waiter`. The total number of concurrent blocking
+/// tasks is therefore bounded by one runner plus [`MAX_PROBE_WAITERS`]
+/// waiters.
+pub enum ProbeAdmission {
+    /// A fresh cache hit: the caller needs no blocking task at all.
+    Ready(Vec<Volume>),
+    /// The waiter bound is already reached: reject the request immediately.
+    Busy,
+    /// The caller must run the probe: submit exactly one blocking task that
+    /// calls [`run_block_volumes_probe`].
+    Runner,
+    /// The caller joins the in-flight probe: submit exactly one blocking task
+    /// that calls [`wait_shared_probe`] with the returned guard.
+    Waiter(WaiterGuard),
+}
+
+/// A reservation of one of the [`MAX_PROBE_WAITERS`] waiter slots. Dropping it
+/// releases the slot, so a caller that is cancelled or errors out cannot leak
+/// capacity.
+pub struct WaiterGuard;
+
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        let mut state = PROBE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        // Saturating, not `-= 1`: the counter is process-global and a waiter
+        // can outlive the generation it joined (see the coalescing tests for
+        // the underflow window CI reported). Under-counting a freed slot is
+        // the safe direction: the worst case is admitting one extra waiter,
+        // not an underflow panic inside the daemon.
+        state.waiters = state.waiters.saturating_sub(1);
+    }
+}
+
+/// Decide, under the probe-state lock and before any blocking task exists,
+/// how one volume request is to be served.
+fn admit_probe() -> ProbeAdmission {
+    let mut state = PROBE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    // A fresh cache is served without probing, even if another probe is
+    // running (that probe will only replace it with an equivalent, newer
+    // list). No blocking task is needed in this case.
+    if let Some((at, cached)) = &state.cached {
+        if at.elapsed() < PROBE_CACHE_TTL {
+            return ProbeAdmission::Ready(cached.clone());
+        }
+    }
+    if state.in_flight {
+        if state.waiters >= MAX_PROBE_WAITERS {
+            return ProbeAdmission::Busy;
+        }
+        // Join the in-flight probe instead of starting a second one.
+        state.waiters += 1;
+        return ProbeAdmission::Waiter(WaiterGuard);
+    }
+    state.in_flight = true;
+    ProbeAdmission::Runner
+}
+
+/// Admission step for the D-Bus `ListVolumes` handler: coalesces a request
+/// into a **single** shared, cached, bounded probe and returns the decision
+/// **before** the handler submits any blocking task.
 ///
 /// `ListVolumes` is callable by every local UID without polkit, and each probe
 /// spawns `blkid` and waits for it. Without coalescing, a local burst starts one
 /// blocking job and one child per call. Here:
 ///
-/// * a result younger than [`PROBE_CACHE_TTL`] is served directly (no work);
+/// * a result younger than [`PROBE_CACHE_TTL`] is served directly (no work,
+///   no blocking task);
 /// * concurrent callers join the in-flight probe instead of starting another;
 /// * at most [`MAX_PROBE_WAITERS`] callers may wait, others get
-///   [`VolumesProbe::Busy`];
+///   [`ProbeAdmission::Busy`];
 /// * the probe itself is bounded by [`PROBE_TIMEOUT`], after which the child is
 ///   killed and reaped before the slot is released.
-pub fn shared_block_volumes() -> VolumesProbe {
-    shared_probe(list_block_volumes)
+///
+/// See [`ProbeAdmission`] for the required follow-up of each variant: at most
+/// one runner task plus `MAX_PROBE_WAITERS` waiter tasks can exist at once.
+pub fn admit_block_volumes() -> ProbeAdmission {
+    admit_probe()
 }
 
-/// The coalescing logic of [`shared_block_volumes`], generic over the probe so
-/// it can be tested without touching block devices.
-fn shared_probe(probe: impl FnOnce() -> Vec<Volume>) -> VolumesProbe {
-    let mut state = PROBE_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    // A fresh cache is served without probing, even if another probe is running
-    // (that probe will only replace it with an equivalent, newer list).
-    if let Some((at, cached)) = &state.cached {
-        if at.elapsed() < PROBE_CACHE_TTL {
-            return VolumesProbe::Ready(cached.clone());
-        }
-    }
-    if state.in_flight {
-        if state.waiters >= MAX_PROBE_WAITERS {
-            return VolumesProbe::Busy;
-        }
-        // Wait for the in-flight probe (or the wait deadline) instead of
-        // starting a second one.
-        let seen = state.generation;
-        state.waiters += 1;
-        let (mut state, _) = PROBE_DONE
-            .wait_timeout_while(state, PROBE_TIMEOUT + Duration::from_secs(1), |s| {
-                s.in_flight && s.generation == seen
-            })
-            .unwrap_or_else(|e| e.into_inner());
-        // Saturating, not `-= 1`: the counter is process-global and every waiter
-        // increments it under this same lock, but a waiter can outlive the
-        // generation it joined -- a probe that finished before this caller
-        // re-acquired the lock, or a result reset out from under two waiting
-        // generations. In that window the counter is legitimately already zero,
-        // and a bare decrement panics with "attempt to subtract with overflow"
-        // (this is the intermittent failure CI reported in
-        // `concurrent_probes_coalesce_into_one_child`). Under-counting a freed
-        // slot is the safe direction: the worst case is admitting one extra
-        // waiter, not an underflow panic inside the daemon.
-        state.waiters = state.waiters.saturating_sub(1);
-        return match &state.cached {
-            Some((_, cached)) => VolumesProbe::Ready(cached.clone()),
-            None => VolumesProbe::Busy,
-        };
-    }
-    state.in_flight = true;
-    drop(state);
+/// The runner half of an admitted [`ProbeAdmission::Runner`]: run the block
+/// probe and publish the result to the shared cache, waking waiters. Must be
+/// called from inside the single blocking task the runner submitted.
+pub fn run_block_volumes_probe() -> Vec<Volume> {
+    run_with_probe(list_block_volumes)
+}
 
+/// Run `probe` and publish its result to the shared cache, waking waiters.
+fn run_with_probe(probe: impl FnOnce() -> Vec<Volume>) -> Vec<Volume> {
     let volumes = probe();
 
     let mut state = PROBE_STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -219,7 +256,31 @@ fn shared_probe(probe: impl FnOnce() -> Vec<Volume>) -> VolumesProbe {
     state.cached = Some((Instant::now(), volumes.clone()));
     drop(state);
     PROBE_DONE.notify_all();
-    VolumesProbe::Ready(volumes)
+    volumes
+}
+
+/// The waiter half of an admitted [`ProbeAdmission::Waiter`]: wait for the
+/// in-flight probe (or the wait deadline) and return its result. Must be
+/// called from inside the single blocking task the waiter submitted; `guard`
+/// releases the waiter slot on drop.
+pub fn wait_shared_probe(guard: WaiterGuard) -> VolumesProbe {
+    let state = PROBE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = state.generation;
+    let (state, _) = PROBE_DONE
+        .wait_timeout_while(state, PROBE_TIMEOUT + Duration::from_secs(1), |s| {
+            s.in_flight && s.generation == seen
+        })
+        .unwrap_or_else(|e| e.into_inner());
+    // Read the result under the current lock hold, release it, and only then
+    // drop `guard` (its Drop re-locks to release the waiter slot, so it must
+    // not run while this lock is still held).
+    let result = match &state.cached {
+        Some((_, cached)) => VolumesProbe::Ready(cached.clone()),
+        None => VolumesProbe::Busy,
+    };
+    drop(state);
+    drop(guard);
+    result
 }
 
 /// Split a device path into its parent and trailing partition number.
@@ -496,6 +557,17 @@ TYPE=swap
         state.cached = None;
     }
 
+    /// The inline coalescing path used by the tests, equivalent to the
+    /// runner/waiter halves the D-Bus handler submits as blocking tasks.
+    fn shared_probe(probe: impl FnOnce() -> Vec<Volume>) -> VolumesProbe {
+        match admit_probe() {
+            ProbeAdmission::Ready(volumes) => VolumesProbe::Ready(volumes),
+            ProbeAdmission::Busy => VolumesProbe::Busy,
+            ProbeAdmission::Runner => VolumesProbe::Ready(run_with_probe(probe)),
+            ProbeAdmission::Waiter(guard) => wait_shared_probe(guard),
+        }
+    }
+
     #[test]
     fn concurrent_probes_coalesce_into_one_child() {
         // The admission finding: many independent callers must not each start a
@@ -565,6 +637,102 @@ TYPE=swap
             matches!(shared_probe(Vec::new), VolumesProbe::Busy),
             "a caller past the waiter bound must get Busy, not a new probe"
         );
+        reset_probe_state();
+    }
+
+    #[test]
+    fn admission_is_decided_before_any_blocking_task_is_submitted() {
+        // Marketplace finding (2026-12-02): the D-Bus handler used to submit a
+        // blocking task per request and only then learn that the request
+        // should have been served from the cache or rejected. Admission must
+        // decide cache/busy/runner/waiter with no task submitted, and the
+        // runner/waiter split must still coalesce.
+        let _serial = lock_probe_tests();
+        reset_probe_state();
+
+        // First caller becomes the runner (a task will be submitted).
+        assert!(matches!(
+            admit_probe(),
+            ProbeAdmission::Runner | ProbeAdmission::Waiter(_)
+        ));
+        // Every subsequent caller while the probe is in flight is admitted as
+        // a waiter (one bounded task each), until the bound, then Busy.
+        let mut guards = Vec::new();
+        for _ in 0..MAX_PROBE_WAITERS {
+            match admit_probe() {
+                ProbeAdmission::Waiter(guard) => guards.push(guard),
+                _ => panic!("an in-flight probe must admit waiters"),
+            }
+        }
+        assert!(matches!(admit_probe(), ProbeAdmission::Busy));
+        // Dropping the guards releases the slots, so callers are admitted
+        // again: no capacity is leaked by rejected or cancelled callers.
+        drop(guards);
+        assert!(matches!(
+            admit_probe(),
+            ProbeAdmission::Waiter(_) | ProbeAdmission::Runner
+        ));
+        reset_probe_state();
+
+        // A fresh cache needs no blocking task at all.
+        {
+            let mut state = PROBE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            state.cached = Some((Instant::now(), vec![test_volume("/dev/omavry-cache")]));
+        }
+        match admit_probe() {
+            ProbeAdmission::Ready(v) => {
+                assert_eq!(v[0].device, PathBuf::from("/dev/omavry-cache"));
+            }
+            _ => panic!("a fresh cache must be admitted without a task"),
+        }
+        reset_probe_state();
+    }
+
+    #[test]
+    fn runner_and_waiter_halves_coalesce_and_release_slots() {
+        let _serial = lock_probe_tests();
+        reset_probe_state();
+
+        // Runner path publishes the result and releases the slot.
+        let runner = std::thread::spawn(|| match admit_probe() {
+            ProbeAdmission::Runner => run_with_probe(|| {
+                std::thread::sleep(Duration::from_millis(50));
+                vec![test_volume("/dev/omavry-split")]
+            }),
+            _ => panic!("the first caller must be the runner"),
+        });
+        // Wait until the runner has actually claimed the in-flight slot
+        // before spawning the waiter, so admission ordering is deterministic.
+        loop {
+            let claimed = PROBE_STATE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .in_flight;
+            if claimed || runner.is_finished() {
+                break;
+            }
+        }
+        // Waiter path joins the runner and receives its published result.
+        let waiter = std::thread::spawn(|| match admit_probe() {
+            ProbeAdmission::Waiter(guard) => match wait_shared_probe(guard) {
+                VolumesProbe::Ready(v) => v,
+                VolumesProbe::Busy => panic!("an in-flight probe must be joined, not timed out"),
+            },
+            _ => panic!("the second caller must be a waiter"),
+        });
+        assert_eq!(
+            runner.join().unwrap()[0].device,
+            PathBuf::from("/dev/omavry-split")
+        );
+        assert_eq!(
+            waiter.join().unwrap()[0].device,
+            PathBuf::from("/dev/omavry-split")
+        );
+
+        let state = PROBE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!state.in_flight);
+        assert_eq!(state.waiters, 0, "the waiter slot must be released");
+        drop(state);
         reset_probe_state();
     }
 
