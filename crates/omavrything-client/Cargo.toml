@@ -13,6 +13,7 @@ omavrything-core.workspace = true
 serde_json = { workspace = true }
 zbus = { workspace = true }
 tokio = { workspace = true }
+libc.workspace = true
 
 [lints]
 workspace = true

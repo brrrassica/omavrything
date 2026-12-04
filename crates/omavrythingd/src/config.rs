@@ -236,12 +236,12 @@ impl SharedConfig {
     /// Remember a mounted volume in the state config.
     ///
     /// The entry is stored by the volume's filesystem UUID (stable across
-    /// reconnects) whenever it is known; a bare `/dev/...` path is only stored
-    /// as a legacy fallback when the UUID is unknown (marketplace finding,
-    /// 2026-12-04: a volatile device path can be reused by a different drive
-    /// after a reconnect, so a remembered path alone must not authorize a
-    /// mount or index). The stored string is `uuid=<uuid>` for the stable
-    /// form.
+    /// reconnects) whenever it is known; the stored string is `uuid=<uuid>`.
+    /// The daemon no longer records a volume without a UUID at all: a bare
+    /// `/dev/...` path does not identify a volume, so a path-only entry is
+    /// only ever seen as pre-migration state (marketplace finding,
+    /// 2026-12-04). Re-remembering a UUID known for the volume replaces the
+    /// legacy path entry.
     pub fn remember_volume(&self, device: &str, uuid: Option<&str>) -> Result<(), String> {
         let Some(path) = &self.state_path else {
             return Ok(());

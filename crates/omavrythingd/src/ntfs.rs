@@ -11,10 +11,10 @@
 //! (re-indexing when it returns).
 
 use std::collections::{HashMap, HashSet};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -41,6 +41,15 @@ pub(crate) const UNMOUNT_TIMEOUT: Duration = Duration::from_secs(10);
 /// `Mutex<NtfsPolicy>`; this lock also covers a save reached through a
 /// different policy instance (e.g. startup reconciliation).
 static POLICY_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Serialize ownership-file writes the same way: `save_snapshot` is captured
+/// outside the ownership mutex (issue 147), so two threads can reach the disk
+/// write concurrently.
+static OWNERSHIP_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Per-saver temp-name nonce, so concurrent saves never share one fixed temp
+/// path (same collision issue 145 fixed for the state config).
+static STATE_SAVE_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// M18 (B2): the mount-ownership state file, next to the auto-mount policy.
 /// One `mount_point<TAB>owned` line per tracked mount; `owned` is `1` for a
@@ -703,13 +712,10 @@ impl MountOwnership {
 
     /// Atomically write a previously captured snapshot.
     pub fn save_snapshot_to(path: &Path, body: &str) -> io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        // Atomic write: a crash mid-write leaves the previous state intact.
-        let tmp = path.with_extension("state.tmp");
-        std::fs::write(&tmp, body.as_bytes())?;
-        std::fs::rename(tmp, path)
+        let _guard = OWNERSHIP_WRITE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        save_state_atomically(path, body)
     }
 
     /// Persist the current state atomically.
@@ -717,6 +723,40 @@ impl MountOwnership {
         let (path, body) = self.save_snapshot();
         Self::save_snapshot_to(&path, &body)
     }
+}
+
+/// Atomically replace the NTFS state file `path` with `body`.
+///
+/// Each saver writes its own uniquely named temp file — a shared fixed temp
+/// name collides when two saves run concurrently (issue 145) — and the temp is
+/// created through [`omavrything_core::private_file::open_private`], so it
+/// carries its final mode from the moment it exists (a plain write would be
+/// `0666 & ~umask` for an interval another local process could open it in),
+/// never reuses a leftover inode, and does not write through a symlink planted
+/// at the predictable path (marketplace finding, 2026-12-04). An existing file
+/// keeps its mode; a new one is owner-only, since these files record mount
+/// points and volume UUIDs. Writers to the same file are serialized by the
+/// caller's write lock.
+fn save_state_atomically(path: &Path, body: &str) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mode = std::fs::metadata(path)
+        .map(|m| m.permissions().mode() & 0o777)
+        .unwrap_or(0o600);
+    let nonce = STATE_SAVE_NONCE.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("state.tmp.{}.{}", std::process::id(), nonce));
+    let result = (|| {
+        let mut file = omavrything_core::private_file::open_private(&tmp, mode)?;
+        file.write_all(body.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// Every mount point currently live in `/proc/mounts`, not just the private
@@ -1186,12 +1226,7 @@ impl NtfsPolicy {
         // B7: serialize writers and write atomically (temp file + rename), so a
         // crash mid-write leaves the previous policy intact.
         let _guard = POLICY_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let tmp = path.with_extension("state.tmp");
-        std::fs::write(&tmp, body.as_bytes())?;
-        std::fs::rename(tmp, path)
+        save_state_atomically(path, body)
     }
 }
 
@@ -1506,6 +1541,66 @@ mod tests {
         assert_eq!(reloaded.len(), 1);
         assert!(reloaded.is_owned(Path::new("/mp/a")));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), good);
+    }
+
+    #[test]
+    fn concurrent_ownership_saves_never_share_a_temp_file() {
+        // Marketplace finding (2026-12-04), same class as issue 145: a shared
+        // fixed temp name lets two concurrent saves truncate each other's temp
+        // file between the write and the rename, publishing a torn body. Each
+        // saver now owns a uniquely named temp, so every published file is one
+        // saver's complete body.
+        let dir = std::env::temp_dir().join(format!("omavrything-own-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mounts.state");
+
+        let bodies: Vec<String> = (0..8)
+            .map(|i| (0..200).map(|j| format!("/mp/{i}/f{j}\t1\n")).collect())
+            .collect();
+        let handles: Vec<_> = bodies
+            .iter()
+            .map(|body| {
+                let path = path.clone();
+                let body = body.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..25 {
+                        MountOwnership::save_snapshot_to(&path, &body).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        // The published file is exactly one of the complete bodies.
+        let final_body = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            bodies.contains(&final_body),
+            "published body is torn or foreign"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_ntfs_state_file_is_owner_only_despite_the_umask() {
+        // Marketplace finding (2026-12-04): the state files record mount
+        // points and volume UUIDs, so a new file must be owner-only from the
+        // moment it exists, not `0666 & ~umask` tightened afterwards.
+        let dir = std::env::temp_dir().join(format!("omavrything-own-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mounts.state");
+
+        let previous = unsafe { libc::umask(0) };
+        MountOwnership::save_snapshot_to(&path, "/mp/a\t1\n").unwrap();
+        unsafe { libc::umask(previous) };
+
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "a new state file must be owner-only");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

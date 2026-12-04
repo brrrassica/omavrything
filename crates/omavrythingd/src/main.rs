@@ -20,10 +20,10 @@ mod volumes;
 
 use std::collections::HashSet;
 use std::ffi::CString;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -206,12 +206,17 @@ fn main() {
         });
     }
 
-    // A stale socket from a previous run would make bind() fail.
-    if let Some(parent) = args.socket.parent() {
-        if let Err(err) = std::fs::create_dir_all(parent) {
-            warn!(path = %parent.display(), error = %err, "failed to create socket directory");
-        }
-    }
+    // A stale socket from a previous run would make bind() fail. The socket
+    // path is predictable (it is how the shell plugin and the CLI find the
+    // daemon), so nothing at a user-writable location may be trusted blindly:
+    // refuse to serve from a world-writable directory, and only remove a stale
+    // node that is genuinely this daemon's leftover socket (marketplace
+    // finding, 2026-12-04). Removing unconditionally would let a --socket path
+    // assembled from user input (e.g. $XDG_RUNTIME_DIR) delete an arbitrary
+    // foreign node, and binding at a squatted path in a sticky world-writable
+    // directory would either fail opaquely or, for a root daemon, evict an
+    // impostor the client cannot distinguish from this daemon.
+    secure_socket_location(&args.socket);
     // Refuse to start a second daemon on the same socket.
     let _singleton = match acquire_singleton(&args.socket) {
         Ok(file) => file,
@@ -219,7 +224,8 @@ fn main() {
             error!(
                 socket = %args.socket.display(),
                 error = %err,
-                "another omavrythingd appears to be running"
+                "cannot acquire the daemon lock: either another omavrythingd \
+                 is running on this socket, or the lock path is not usable"
             );
             std::process::exit(1);
         }
@@ -487,16 +493,32 @@ fn run_startup(
     }
 }
 
+/// The filesystem UUID a remembered-volume entry authorizes, if any.
+///
+/// Only the stable `uuid=<uuid>` form identifies a volume: a legacy bare
+/// `/dev/...` path (or any unrecognized prefix) yields `None`, because a
+/// different UUID-less drive can reuse the same device name and a path alone
+/// cannot tell them apart (marketplace finding, 2026-12-04).
+fn remembered_volume_uuid(entry: &str) -> Option<&str> {
+    match entry.split_once('=') {
+        Some(("uuid", uuid)) => Some(uuid),
+        _ => None,
+    }
+}
+
 /// Mount and index the non-NTFS volumes remembered in the state config.
 ///
 /// Entries are resolved against a live block probe before anything is mounted
 /// (marketplace finding, 2026-12-04): a `uuid=<uuid>` entry matches the volume
-/// carrying that filesystem UUID, which is stable across reconnects. A legacy
-/// bare `/dev/...` entry was only ever recorded for a volume whose filesystem
-/// had **no** UUID, so it is honored only while the device at that path is
-/// currently detected *and still has no UUID* — a different drive that took
-/// over the device name is skipped (and so is the migration). A remembered
-/// entry that matches nothing is skipped instead of being mounted.
+/// carrying that filesystem UUID, which is stable across reconnects. A
+/// remembered entry that matches nothing is skipped instead of being mounted.
+///
+/// A legacy bare `/dev/...` path entry authorizes nothing at all: a different
+/// UUID-less drive can reuse the same device name and a path alone cannot tell
+/// them apart (marketplace finding, 2026-12-04). Legacy entries are dropped,
+/// and the daemon no longer records path-only entries; a volume whose
+/// filesystem has no UUID can still be mounted explicitly from the settings
+/// UI, it is just not remembered across reconnects.
 fn run_remembered_volumes(
     index: Arc<IndexManager>,
     config: Arc<SharedConfig>,
@@ -512,37 +534,33 @@ fn run_remembered_volumes(
     );
     let detected = volumes::list_block_volumes();
     for entry in entries {
-        let (by_uuid, key) = match entry.split_once('=') {
-            Some(("uuid", uuid)) => (true, uuid),
-            // A legacy bare device path (or an unknown prefix): matched
-            // against the device path and migrated after a successful mount.
-            _ => (false, entry.as_str()),
-        };
-        let Some(volume) = detected.iter().find(|v| {
-            if by_uuid {
-                v.uuid.as_deref() == Some(key)
-            } else {
-                v.device.to_string_lossy() == key
+        let uuid = match remembered_volume_uuid(&entry) {
+            Some(uuid) => uuid,
+            // A legacy bare device path (or an unknown prefix): never mount
+            // on the strength of a path, and drop the entry so it stops
+            // warning on every start.
+            _ => {
+                warn!(
+                    entry = %entry,
+                    "volumes: dropping the legacy device-path entry; device paths do not identify a volume"
+                );
+                if let Err(e) = config.forget_volume(&entry, None) {
+                    warn!(
+                        entry = %entry,
+                        error = %e,
+                        "volumes: could not drop the legacy device-path entry"
+                    );
+                }
+                continue;
             }
-        }) else {
+        };
+        let Some(volume) = detected.iter().find(|v| v.uuid.as_deref() == Some(uuid)) else {
             warn!(
                 entry = %entry,
                 "volumes: remembered volume is not currently detected; skipping"
             );
             continue;
         };
-        // A legacy path entry was recorded only because the original volume's
-        // filesystem had no UUID. A device that now reports a UUID is a
-        // different volume that took over the device name: never mount it on
-        // the strength of a remembered path (marketplace finding, 2026-12-04).
-        if !by_uuid && volume.uuid.is_some() {
-            warn!(
-                entry = %entry,
-                uuid = %volume.uuid.as_deref().unwrap_or_default(),
-                "volumes: remembered device path now belongs to a different volume; skipping"
-            );
-            continue;
-        }
         // NTFS is handled by the NTFS startup pass (its policy remembers UUIDs).
         if volume.is_ntfs() {
             continue;
@@ -559,20 +577,6 @@ fn run_remembered_volumes(
                 continue;
             }
         };
-        // A legacy device-path entry has proven itself against the live
-        // probe: migrate it to the stable UUID form so the next start no
-        // longer trusts the path.
-        if !by_uuid {
-            if let Err(e) =
-                config.remember_volume(&device.to_string_lossy(), volume.uuid.as_deref())
-            {
-                warn!(
-                    device = %device.display(),
-                    error = %e,
-                    "volumes: could not migrate the remembered device path to its uuid"
-                );
-            }
-        }
         if index
             .roots()
             .iter()
@@ -601,6 +605,68 @@ fn run_remembered_volumes(
     }
     let entries = index.len() as u64;
     let _ = events.send(IndexEvent::Changed { entries });
+}
+
+/// Secure the socket location before anything is removed or bound there.
+///
+/// The socket path is predictable — it is how every client finds the daemon —
+/// so a location another local user can write to cannot be trusted:
+///
+/// * A world-writable parent directory lets another user squat the path (a
+///   fake daemon clients cannot tell from the real one) or plant a node this
+///   daemon would then remove or open. Refuse, and say how to fix it.
+/// * An existing node is only removed when it is a socket owned by this
+///   daemon's user or by root — this daemon's stale leftover, never a foreign
+///   node an attacker planted or a --socket path assembled from user input.
+fn secure_socket_location(socket: &Path) {
+    if let Some(parent) = socket.parent() {
+        if let Err(err) = std::fs::create_dir_all(parent) {
+            warn!(path = %parent.display(), error = %err, "failed to create socket directory");
+        }
+    }
+    if let Err(reason) = check_socket_location(socket) {
+        error!(socket = %socket.display(), "{reason}");
+        std::process::exit(1);
+    }
+    if let Err(err) = std::fs::remove_file(socket) {
+        if err.kind() != io::ErrorKind::NotFound {
+            error!(socket = %socket.display(), error = %err, "failed to remove the stale socket");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// The disclosure decision, split out so the security boundary can be tested.
+fn check_socket_location(socket: &Path) -> Result<(), String> {
+    if let Some(parent) = socket.parent() {
+        let world_writable = std::fs::metadata(parent)
+            .map(|m| m.permissions().mode() & 0o002 != 0)
+            .unwrap_or(false);
+        if world_writable {
+            return Err(
+                "refusing to bind a socket in a world-writable directory; set \
+                 XDG_RUNTIME_DIR or pass --socket inside a directory only the \
+                 daemon user can write (marketplace finding, 2026-12-04)"
+                    .into(),
+            );
+        }
+    }
+    match std::fs::symlink_metadata(socket) {
+        Ok(meta) => {
+            use std::os::unix::fs::FileTypeExt;
+            if !meta.file_type().is_socket() {
+                return Err("refusing to remove the existing node: it is not a socket".into());
+            }
+            // SAFETY: `geteuid` has no preconditions.
+            let euid = unsafe { libc::geteuid() };
+            if meta.uid() != euid && meta.uid() != 0 {
+                return Err("refusing to remove a socket owned by another user".into());
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("cannot inspect the socket path: {err}")),
+    }
 }
 
 /// Set the socket to mode `0660` and, when running as root, group
@@ -642,7 +708,44 @@ fn sudo_invoker() -> Option<(libc::uid_t, libc::gid_t)> {
 /// socket. The returned `File` must be kept alive for the process lifetime.
 fn acquire_singleton(socket: &Path) -> io::Result<File> {
     let lock_path = with_lock_suffix(socket);
-    let file = File::create(&lock_path)?;
+    // The lock path is predictable, so never write through an inode this call
+    // did not create: `File::create` would follow a symlink planted there
+    // (as root, truncating whatever it points at) and would ignore the mode
+    // for an existing file (marketplace finding, 2026-12-04). Create a fresh
+    // inode instead, and when a lock already exists open it without following
+    // symlinks and only if it is a regular file of this uid or root's.
+    let file = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&lock_path)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            let meta = std::fs::symlink_metadata(&lock_path)?;
+            if !meta.is_file() {
+                return Err(io::Error::other(format!(
+                    "{} is not a regular file; refusing to use it as the daemon lock",
+                    lock_path.display()
+                )));
+            }
+            let euid = unsafe { libc::geteuid() };
+            if meta.uid() != euid && meta.uid() != 0 {
+                return Err(io::Error::other(format!(
+                    "{} is owned by another user; refusing to use it as the daemon lock",
+                    lock_path.display()
+                )));
+            }
+            // O_NOFOLLOW closes the check-then-open race with a planted symlink.
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&lock_path)?
+        }
+        Err(err) => return Err(err),
+    };
     // SAFETY: `file` is a valid open fd; `flock` has no other preconditions.
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if rc != 0 {
@@ -1912,6 +2015,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_legacy_device_path_entry_never_yields_a_uuid() {
+        // Marketplace finding (2026-12-04): a remembered entry authorizes a
+        // mount only through the stable filesystem UUID. A device path —
+        // legacy state or an unknown prefix — must not resolve to anything,
+        // or a different UUID-less drive reusing the name would inherit the
+        // saved authorization.
+        assert_eq!(remembered_volume_uuid("uuid=AAAA-BBBB"), Some("AAAA-BBBB"));
+        assert_eq!(remembered_volume_uuid("/dev/sdb1"), None);
+        assert_eq!(remembered_volume_uuid("weird=form"), None);
+    }
+
+    #[test]
     fn singleton_lock_is_exclusive() {
         let dir =
             std::env::temp_dir().join(format!("omavrything-singleton-{}", std::process::id()));
@@ -1924,6 +2039,62 @@ mod tests {
         drop(first);
         // Once released, the lock can be re-acquired.
         assert!(acquire_singleton(&sock).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_planted_symlink_at_the_lock_path_is_never_written_through() {
+        // Marketplace finding (2026-12-04): the lock path is predictable, and
+        // `File::create` would follow a symlink planted there — as root,
+        // truncating whatever it points at. The lock must refuse the node.
+        let dir = std::env::temp_dir().join(format!("omavrything-lock-sym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"do not touch").unwrap();
+        let sock = dir.join("omavrything.sock");
+        std::os::unix::fs::symlink(&victim, sock.with_extension("sock.lock")).unwrap();
+
+        let err = acquire_singleton(&sock).unwrap_err();
+        assert!(
+            err.to_string().contains("not a regular file"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&victim).unwrap(),
+            b"do not touch",
+            "the symlink target must be untouched"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_socket_location_check_refuses_untrusted_locations() {
+        // Marketplace finding (2026-12-04): the socket path is predictable, so
+        // a world-writable directory (the /tmp fallback) and a foreign-owned
+        // stale node must both be refused; this daemon's own leftover socket
+        // in a private directory is accepted.
+        let dir = std::env::temp_dir().join(format!("omavrything-sockloc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // A stale socket owned by this daemon's user, in a private directory.
+        let sock = dir.join("omavrything.sock");
+        std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        assert!(check_socket_location(&sock).is_ok());
+
+        // A world-writable parent directory: refused even with no node.
+        let world = dir.join("world");
+        std::fs::create_dir_all(&world).unwrap();
+        std::fs::set_permissions(&world, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(check_socket_location(&world.join("omavrything.sock")).is_err());
+
+        // A non-socket node: refused.
+        let plain = dir.join("plain");
+        std::fs::write(&plain, b"not a socket").unwrap();
+        assert!(check_socket_location(&plain).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

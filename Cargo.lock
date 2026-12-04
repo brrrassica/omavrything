@@ -460,7 +460,7 @@ dependencies = [
 
 [[package]]
 name = "omavrything-cli"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "omavrything-client",
  "omavrything-core",
@@ -470,8 +470,9 @@ dependencies = [
 
 [[package]]
 name = "omavrything-client"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
+ "libc",
  "omavrything-core",
  "serde_json",
  "tokio",
@@ -480,7 +481,7 @@ dependencies = [
 
 [[package]]
 name = "omavrything-core"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "criterion",
  "inotify",
@@ -494,11 +495,11 @@ dependencies = [
 
 [[package]]
 name = "omavrything-ntfs"
-version = "0.2.10"
+version = "0.2.11"
 
 [[package]]
 name = "omavrythingd"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "libc",
  "memmap2",

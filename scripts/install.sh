@@ -78,12 +78,16 @@ plugin_new=""
 # Root-owned copies of the binaries, hashed here and installed from here so the
 # bytes that are verified are exactly the bytes that are installed.
 staged_bindir=""
+# Root-owned snapshot of every privileged input (manifest, checksums, systemd,
+# D-Bus, polkit, plugin QML, docs); `here` is re-pointed at it after it is made.
+install_stage=""
 
 cleanup_staging() {
   if [[ -n "$share_stage" ]]; then rm -rf "$share_stage" || true; fi
   if [[ -n "$doc_stage" ]]; then rm -rf "$doc_stage" || true; fi
   if [[ -n "$plugin_new" ]]; then rm -rf "$plugin_new" || true; fi
   if [[ -n "$staged_bindir" ]]; then rm -rf "$staged_bindir" || true; fi
+  if [[ -n "$install_stage" ]]; then rm -rf "$install_stage" || true; fi
 }
 trap cleanup_staging EXIT
 
@@ -123,6 +127,37 @@ if [[ ! -x "$bindir/omavrythingd" || ! -x "$bindir/omavry" ]]; then
   die "omavrythingd/omavry not found in $bindir; run scripts/build.sh first"
 fi
 
+# Everything the privileged install consumes is read from a root-owned
+# snapshot, never again from the checkout (marketplace finding, 2026-12-04).
+# The checkout is writable by the invoking user, and pkexec authorized one
+# moment in time: reading the checksums, the systemd unit, the D-Bus and
+# polkit policy, or the plugin files individually as root would let a
+# user-level process change the bytes between two privileged reads. Copy the
+# inputs once, right now, into a directory only root can write, and point
+# `here` at the snapshot for the rest of the install. Plain `cp` (not -a/-p)
+# so the copies are created root-owned regardless of who owns the originals.
+# The snapshot's bytes still originate from the checkout the user chose to
+# install; what keeps already-released digests trustworthy across upgrades is
+# the recorded pin file checked during verification below.
+# The per-user plugin copy later on runs as the invoking user, which cannot
+# read a root-only tree, so it reads from the checkout -- the plugin lives in
+# the user's own ~/.config either way, and no privilege boundary is crossed.
+checkout="$here"
+install_stage="$(mktemp -d "${TMPDIR:-/tmp}/omavrything-install.XXXXXX")"
+for item in manifest.json data shell docs README.md LICENSE; do
+  [[ -e "$here/$item" ]] || continue
+  cp -r "$here/$item" "$install_stage/" ||
+    die "cannot snapshot $here/$item for the privileged install"
+done
+if [[ -f "$here/scripts/daemon-checksums.txt" ]]; then
+  mkdir -p "$install_stage/scripts"
+  cp "$here/scripts/daemon-checksums.txt" "$install_stage/scripts/" ||
+    die "cannot snapshot scripts/daemon-checksums.txt for the privileged install"
+fi
+chown -R root:root "$install_stage" || die "cannot take ownership of the install snapshot"
+chmod 755 "$install_stage"
+here="$install_stage"
+
 # The version reported by the manifest, used for the install summary and to
 # locate the pinned digests.
 version="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
@@ -134,21 +169,35 @@ version="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
 # archive, or a --bindir override). A local build (scripts/build.sh) is not the
 # pinned release binary, so it must be installed with --no-verify.
 #
-# The check is done on copies staged into a root-owned, 0700 directory, and the
-# staged copies are what gets installed. Hashing the files in $bindir in place
-# and then installing them would leave a TOCTOU window (marketplace finding,
-# 2026-12-04): $bindir is owned by the invoking user, who could swap the bytes
-# between the verification and the privileged `install`. Staging first means
-# the bytes that are hashed are exactly the bytes that are installed.
+# The binaries and the digests are both read from root-owned copies: the
+# binaries are staged into a 0700 directory, and the pin file comes from the
+# snapshot above. Hashing the files in $bindir in place, or trusting the
+# checkout's copy of the pin file at root time, would let the invoking user's
+# processes swap the bytes (marketplace findings, 2026-12-04). Staging first
+# means the bytes that are hashed are exactly the bytes that are installed.
+staged_bindir="$(mktemp -d "${TMPDIR:-/tmp}/omavrything-verify.XXXXXX")"
+for bin in omavrythingd omavry; do
+  cp "$bindir/$bin" "$staged_bindir/$bin" ||
+    die "cannot stage $bindir/$bin for verification"
+done
 if [[ "$no_verify" == 0 ]]; then
   checksums="$here/scripts/daemon-checksums.txt"
   [[ -f "$checksums" ]] ||
     die "missing $checksums; refusing to install unverified binaries (use --no-verify for a local build)"
-  staged_bindir="$(mktemp -d "${TMPDIR:-/tmp}/omavrything-verify.XXXXXX")"
-  for bin in omavrythingd omavry; do
-    cp "$bindir/$bin" "$staged_bindir/$bin" ||
-      die "cannot stage $bindir/$bin for verification"
-  done
+  # Upgrade trust anchor: the pins recorded at the previous install must
+  # survive unchanged in the new pin file (the file is merged append-only,
+  # see scripts/checksums-add.sh). A checkout whose released digests were
+  # rewritten or removed is refused here, at root, no matter what the
+  # binaries match; a deliberate re-pin must remove the recorded file first.
+  recorded="/usr/lib/omavrything/daemon-checksums.txt"
+  if [[ -f "$recorded" ]]; then
+    while read -r digest name; do
+      [[ -n "$name" && "$digest" != "#"* ]] || continue
+      current="$(awk -v f="$name" '$2 == f { print $1; exit }' "$checksums")"
+      [[ "$current" == "$digest" ]] ||
+        die "pinned digest for $name differs from the recorded install pins in $recorded; if this re-pin was deliberate, remove $recorded and re-run"
+    done <"$recorded"
+  fi
   arch="$(uname -m)"
   for bin in omavrythingd omavry; do
     key="omavrything-${version}-${arch}/bin/${bin}"
@@ -159,6 +208,11 @@ if [[ "$no_verify" == 0 ]]; then
     [[ "$actual" == "$expected" ]] ||
       die "checksum mismatch for $bindir/$bin (expected $expected, got $actual); refusing to install unverified binaries"
   done
+  # Record the pins the running install was verified against: root-owned,
+  # read-only, and independent of the checkout, so the system remembers which
+  # digests it trusts and every future upgrade is checked against them.
+  install -d -m755 /usr/lib/omavrything
+  install -m444 "$checksums" "$recorded"
   log "verified the binaries against the pinned digests"
 else
   warn "skipping binary verification (--no-verify); only use this for a local build"
@@ -418,8 +472,11 @@ if [[ -n "$target_user" ]]; then
     plugin_new="$plugin_dest.new-$$"
     as_user rm -rf "$plugin_new"
     as_user install -d -m755 "$plugin_new/shell/omavrything"
-    as_user install -m644 "$here/manifest.json" "$plugin_new/manifest.json"
-    as_user install -m644 "$here"/shell/omavrything/*.qml "$plugin_new/shell/omavrything/"
+    # Per-user content runs as the invoking user, who cannot be given the
+    # root-owned snapshot; these bytes land in the user's own ~/.config, so
+    # the checkout is the right source (see the snapshot comment above).
+    as_user install -m644 "$checkout/manifest.json" "$plugin_new/manifest.json"
+    as_user install -m644 "$checkout"/shell/omavrything/*.qml "$plugin_new/shell/omavrything/"
 
     # Validate the staged plugin with omarchy when available. The plugin folder
     # is a required argument: bare `omarchy plugin validate` prints usage and

@@ -101,7 +101,13 @@ Item {
     return opts
   }
 
-  readonly property string runtimeDir: Quickshell.env("XDG_RUNTIME_DIR") || "/tmp"
+  // The user socket directory, empty when XDG_RUNTIME_DIR is unset. Like the
+  // query mirror below, the overlay never falls back to /tmp: the socket path
+  // is predictable, and in a world-writable directory another local user can
+  // squat it and read the query text or serve fake results (the CLI guards the
+  // same fallback with an ownership check; the overlay, which has no way to
+  // stat, simply does not connect at all when the runtime directory is unset).
+  readonly property string userSocketDir: Quickshell.env("XDG_RUNTIME_DIR") || ""
   // Socket selection mirrors the CLI's connect_default(): prefer the system
   // daemon's socket (/run/omavrything/omavrything.sock), fall back to the
   // per-user socket in $XDG_RUNTIME_DIR (user-mode daemon). socketProbe resolves
@@ -109,7 +115,7 @@ Item {
   // needs write permission to connect), so a system socket the user cannot reach
   // falls through to the user socket instead of failing. Re-probed on every
   // open() so a daemon that started after the shell is still found.
-  property string socketPath: runtimeDir + "/omavrything.sock"
+  property string socketPath: userSocketDir !== "" ? userSocketDir + "/omavrything.sock" : ""
   // Set when open() is waiting for socketProbe to resolve the socket path
   // before the Socket is allowed to connect.
   property bool pendingOpen: false
@@ -126,8 +132,8 @@ Item {
   // then overwrite the link target with the query) or feed the bar arbitrary
   // content. It therefore uses $XDG_RUNTIME_DIR (0700) and is disabled when
   // that is unset — a Wayland session always sets it — rather than falling back
-  // to /tmp. The socket path above keeps the /tmp fallback only to stay
-  // consistent with the daemon and CLI.
+  // to /tmp. The socket path above follows the same rule: without
+  // $XDG_RUNTIME_DIR the overlay does not fall back to a /tmp socket.
   readonly property string queryDir: Quickshell.env("XDG_RUNTIME_DIR") || ""
   readonly property string queryFile: queryDir !== "" ? queryDir + "/omavrything-query" : ""
 
@@ -540,19 +546,21 @@ Item {
     // Prefer the system socket, then the per-user socket. A socket is only
     // usable if it exists and is writable (connect(2) needs write permission),
     // so an inaccessible system socket falls through to the user socket. The
-    // user socket path is passed as $1 to avoid quoting it into the script.
+    // user socket path is passed as $1 to avoid quoting it into the script,
+    // and is empty when XDG_RUNTIME_DIR is unset (no /tmp fallback: see the
+    // userSocketDir comment).
     command: ["sh", "-c",
       "sys=/run/omavrything/omavrything.sock; usr=$1; " +
       "if [ -S \"$sys\" ] && [ -w \"$sys\" ]; then echo system; " +
-      "elif [ -S \"$usr\" ] && [ -w \"$usr\" ]; then echo user; " +
+      "elif [ -n \"$usr\" ] && [ -S \"$usr\" ] && [ -w \"$usr\" ]; then echo user; " +
       "else echo none; fi",
-      "probe", root.runtimeDir + "/omavrything.sock"]
+      "probe", root.userSocketDir !== "" ? root.userSocketDir + "/omavrything.sock" : ""]
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
         var which = text.trim()
         if (which === "system") root.socketPath = "/run/omavrything/omavrything.sock"
-        else if (which === "user") root.socketPath = root.runtimeDir + "/omavrything.sock"
+        else if (which === "user") root.socketPath = root.userSocketDir + "/omavrything.sock"
         else { root.socketPath = ""; root.daemonAvailable = false }
         if (root.pendingOpen) {
           root.pendingOpen = false
