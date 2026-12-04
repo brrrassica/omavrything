@@ -357,6 +357,7 @@ impl Manager {
                 })?;
             let index = Arc::clone(&self.index);
             let policy = Arc::clone(&self.policy);
+            let partition_uuid = partition.uuid.clone();
             let mount_point = tokio::task::spawn_blocking(move || {
                 ntfs::mount_index_and_remember(&index, &policy, &partition)
             })
@@ -366,7 +367,13 @@ impl Manager {
             self.index.touch();
             let entries = self.index.len() as u64;
             let _ = self.events.send(IndexEvent::Changed { entries });
-            if let Err(e) = self.config.remember_volume(&device.to_string_lossy()) {
+            // Remember the stable UUID, not the volatile device path, so a
+            // reconnect cannot authorize a different drive under the same
+            // name (marketplace finding, 2026-12-04).
+            if let Err(e) = self
+                .config
+                .remember_volume(&device.to_string_lossy(), partition_uuid.as_deref())
+            {
                 warn!(device = %device.display(), error = %e, "failed to persist remembered volume");
             }
             return Ok(mount_point.display().to_string());
@@ -393,7 +400,17 @@ impl Manager {
             &mount_point.display().to_string(),
         )
         .await?;
-        if let Err(e) = self.config.remember_volume(&device.to_string_lossy()) {
+        // Remember the stable filesystem UUID, not the volatile device path
+        // (marketplace finding, 2026-12-04). A missing UUID falls back to the
+        // legacy device form, resolved against a fresh probe at startup.
+        let probe = device.clone();
+        let uuid = tokio::task::spawn_blocking(move || volumes::uuid_for_device(&probe))
+            .await
+            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+        if let Err(e) = self
+            .config
+            .remember_volume(&device.to_string_lossy(), uuid.as_deref())
+        {
             warn!(device = %device.display(), error = %e, "failed to persist remembered volume");
         }
         Ok(mount_point.display().to_string())
@@ -428,7 +445,10 @@ impl Manager {
 
         let entries = self.index.len() as u64;
         let _ = self.events.send(IndexEvent::Changed { entries });
-        if let Err(e) = self.config.remember_volume(&device.to_string_lossy()) {
+        if let Err(e) = self
+            .config
+            .remember_volume(&device.to_string_lossy(), Some(uuid.as_str()))
+        {
             warn!(device = %device.display(), error = %e, "failed to persist remembered volume");
         }
         Ok(mount_point.display().to_string())
@@ -463,7 +483,16 @@ impl Manager {
                 warn!(mount_point = %mount_point.display(), error = %e, "failed to persist mount ownership");
             }
         }
-        if let Err(e) = self.config.forget_volume(&device.to_string_lossy()) {
+        // The stable UUID is resolved so both the legacy device-path entry and
+        // the `uuid=` entry are forgotten (marketplace finding, 2026-12-04).
+        let probe = device.clone();
+        let uuid = tokio::task::spawn_blocking(move || volumes::uuid_for_device(&probe))
+            .await
+            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+        if let Err(e) = self
+            .config
+            .forget_volume(&device.to_string_lossy(), uuid.as_deref())
+        {
             warn!(device = %device.display(), error = %e, "failed to persist forgotten volume");
         }
         let entries = self.index.len() as u64;

@@ -134,7 +134,14 @@ impl FileConfig {
         }
         if let Some(volumes) = &self.volumes {
             for volume in volumes {
-                if !Path::new(volume).is_absolute() {
+                // A remembered volume is identified by its stable filesystem
+                // UUID (marketplace finding, 2026-12-04) or, as a pre-migration
+                // legacy fallback, by an absolute device path.
+                if let Some(uuid) = volume.strip_prefix("uuid=") {
+                    if uuid.trim().is_empty() {
+                        return Err("volume uuid is empty".into());
+                    }
+                } else if !Path::new(volume).is_absolute() {
                     return Err(format!("volume is not absolute: {volume}"));
                 }
             }
@@ -425,6 +432,30 @@ candidate_index = false
         // Unset keys are omitted, not written as null.
         assert!(reloaded.roots.is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remembered_volumes_accept_uuid_and_absolute_path_entries() {
+        // Marketplace finding (2026-12-04): a remembered volume is identified
+        // by its stable `uuid=` form, so validation must accept it alongside
+        // the legacy absolute device-path entries.
+        let config = FileConfig {
+            volumes: Some(vec!["uuid=AAAA-BBBB".into(), "/dev/sdb1".into()]),
+            ..Default::default()
+        };
+        config.validate().unwrap();
+
+        let config = FileConfig {
+            volumes: Some(vec!["uuid=".into()]),
+            ..Default::default()
+        };
+        assert!(config.validate().is_err());
+
+        let config = FileConfig {
+            volumes: Some(vec!["sdb1".into()]),
+            ..Default::default()
+        };
+        assert!(config.validate().is_err());
     }
 
     #[test]

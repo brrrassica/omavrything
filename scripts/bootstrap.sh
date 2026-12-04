@@ -7,8 +7,14 @@
 # (the omarchy.polkit shell plugin); no terminal and no manual command is
 # required.
 #
-# Usage: scripts/bootstrap.sh [--force]
+# Usage: scripts/bootstrap.sh [--force] [--local]
 #   --force   Prompt even if a previous attempt was dismissed.
+#   --local   Developer install: use the local build in the plugin/repo tree
+#             and skip the pinned-digest verification (--no-verify to the
+#             privileged installer). Without this flag the normal setup path
+#             always fetches the verified release asset, so binaries that
+#             happen to sit next to the plugin are never installed as root
+#             (marketplace finding, 2026-12-04).
 #
 # Exit codes:
 #   0    the system daemon is installed (or the user previously declined)
@@ -29,12 +35,14 @@ warn() { printf '\033[1;33m==>\033[0m %s\n' "$*" >&2; }
 die() { printf '\033[1;31m==>\033[0m %s\n' "$*" >&2; exit 1; }
 
 force=0
+allow_local=0
 for arg in "$@"; do
   case "$arg" in
     "") ;; # tolerate an empty argument from the QML caller
     --force) force=1 ;;
+    --local) allow_local=1 ;;
     -h | --help)
-      echo "usage: scripts/bootstrap.sh [--force]"
+      echo "usage: scripts/bootstrap.sh [--force] [--local]"
       exit 0
       ;;
     *) die "unknown option: $arg" ;;
@@ -83,26 +91,35 @@ if [[ "$force" == 0 && "$manifest_version" != "" && -e "$DISMISSED_MARKER" ]] &&
   exit 0
 fi
 
-# Locate the daemon binary. Prefer a local build, then fetch the release asset.
-# Two local locations are checked, in order:
+# Locate the daemon binary. The normal setup path always fetches the verified
+# release asset: a local build is not the pinned release binary and would be
+# installed and executed as root without verification, so it is only used when
+# explicitly requested with --local (a developer install). Two local locations
+# are checked, in order:
 #   shell/omavrything/bin/  the plugin tree (scripts/build.sh stages here too),
 #                           so a plugin installed from a source checkout finds
 #                           the binaries next to the QML;
 #   bin/                    the canonical release layout (a source checkout
 #                           after scripts/build.sh, or the release archive).
-# A bare clone has neither, so the release asset is fetched and verified.
 bindir=""
 local_build=0
-for candidate in "$here/shell/omavrything/bin" "$here/bin"; do
-  if [[ -x "$candidate/omavrythingd" && -x "$candidate/omavry" ]]; then
-    bindir="$candidate"
-    local_build=1
-    break
+if [[ "$allow_local" == 1 ]]; then
+  for candidate in "$here/shell/omavrything/bin" "$here/bin"; do
+    if [[ -x "$candidate/omavrythingd" && -x "$candidate/omavry" ]]; then
+      bindir="$candidate"
+      local_build=1
+      break
+    fi
+  done
+  if [[ -n "$bindir" ]]; then
+    log "using the local build in $bindir (developer install; unverified)"
+  else
+    die "--local was requested but no local build was found (run scripts/build.sh)"
   fi
-done
-if [[ -n "$bindir" ]]; then
-  log "using the local build in $bindir"
 else
+  log "fetching the verified release asset"
+fi
+if [[ -z "$bindir" ]]; then
   bindir="$(mktemp -d "${TMPDIR:-/tmp}/omavrything-bootstrap.XXXXXX")"
   trap 'rm -rf "$bindir"' EXIT
   "$here/scripts/fetch-daemon.sh" "$bindir"
@@ -114,9 +131,10 @@ fi
 # root's home, so the installer must not rely on the current directory (it
 # derives its own path from $BASH_SOURCE).
 #
-# A local build is not the pinned release binary, so the installer must skip the
-# pinned-digest check for it (--no-verify). A fetched build is verified by the
-# installer against the digests pinned in the reviewed source.
+# Only an explicitly requested local build skips the pinned-digest check
+# (--no-verify); a fetched build is verified by the installer against the
+# digests pinned in the reviewed source. The normal setup path therefore never
+# installs binaries it did not verify (marketplace finding, 2026-12-04).
 install_args=(--from-plugin --bindir "$bindir")
 if [[ "$local_build" == 1 ]]; then
   install_args+=(--no-verify)

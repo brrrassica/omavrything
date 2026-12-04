@@ -71,6 +71,23 @@ Notable changes to `omavrything`. The format follows
   blocking task — at most one probe runner plus a bounded number of waiters.
   A cancelled waiter releases its slot via a guard instead of leaking capacity.
 
+- **Bootstrap installs only verified binaries on the normal setup path**
+  (marketplace verification finding, 2026-12-04, medium). `bootstrap.sh`
+  preferred binaries found next to the plugin and passed `--no-verify` to the
+  privileged installer, so any executable dropped into the plugin tree would be
+  installed and run as root. The normal setup path now always fetches and
+  verifies the pinned release asset; a local build is used only with an
+  explicit `--local` developer opt-in.
+
+- **Remembered volumes are identified by their filesystem UUID, not a volatile
+  device path** (marketplace verification finding, 2026-12-04, medium).
+  Mounting through D-Bus stores `uuid=<uuid>` in the state config; at startup
+  remembered entries are resolved against a live block probe, and an entry
+  that matches nothing (device gone, or its name reused by a different drive)
+  is skipped instead of being mounted or indexed. Legacy device-path entries
+  are honored only while that exact device is currently detected and are then
+  migrated to the UUID form; unmount forgets both forms.
+
 ## [0.2.8] — 2026-11-21
 
 ### Fixed

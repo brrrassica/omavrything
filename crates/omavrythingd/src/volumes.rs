@@ -283,6 +283,17 @@ pub fn wait_shared_probe(guard: WaiterGuard) -> VolumesProbe {
     result
 }
 
+/// The filesystem UUID of `device` from a block probe, if any.
+///
+/// Used when persisting a remembered volume: the stable UUID is stored instead
+/// of the volatile device path (marketplace finding, 2026-12-04).
+pub fn uuid_for_device(device: &Path) -> Option<String> {
+    list_block_volumes()
+        .into_iter()
+        .find(|v| v.device == device)
+        .and_then(|v| v.uuid)
+}
+
 /// Split a device path into its parent and trailing partition number.
 ///
 /// `/dev/sda2` -> (`/dev/sda`, 2); `/dev/nvme0n1p3` -> (`/dev/nvme0n1`, 3);

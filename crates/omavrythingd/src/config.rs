@@ -233,19 +233,37 @@ impl SharedConfig {
             .unwrap_or_default()
     }
 
-    /// Remember a mounted device in the state config.
-    pub fn remember_volume(&self, device: &str) -> Result<(), String> {
+    /// Remember a mounted volume in the state config.
+    ///
+    /// The entry is stored by the volume's filesystem UUID (stable across
+    /// reconnects) whenever it is known; a bare `/dev/...` path is only stored
+    /// as a legacy fallback when the UUID is unknown (marketplace finding,
+    /// 2026-12-04: a volatile device path can be reused by a different drive
+    /// after a reconnect, so a remembered path alone must not authorize a
+    /// mount or index). The stored string is `uuid=<uuid>` for the stable
+    /// form.
+    pub fn remember_volume(&self, device: &str, uuid: Option<&str>) -> Result<(), String> {
         let Some(path) = &self.state_path else {
             return Ok(());
+        };
+        let entry = match uuid {
+            Some(uuid) => format!("uuid={uuid}"),
+            None => device.to_string(),
         };
         let _save = self.state_save.lock().unwrap_or_else(|e| e.into_inner());
         let snapshot = {
             let state = self.state.read().unwrap_or_else(|e| e.into_inner());
             let mut snapshot = state.clone();
             let volumes = snapshot.volumes.get_or_insert_with(Vec::new);
-            if !volumes.iter().any(|v| v == device) {
-                volumes.push(device.to_string());
+            // Replace the legacy device-path entry for this volume with the
+            // stable UUID form, so the migration does not leave a stale path
+            // behind. Re-remembering the same UUID is a no-op.
+            if uuid.is_some() {
+                volumes.retain(|v| *v != device && *v != entry);
+            } else if volumes.iter().any(|v| *v == device) {
+                return Ok(());
             }
+            volumes.push(entry);
             snapshot
         };
         // Save outside the state lock (issue 123), but serialized with other
@@ -259,17 +277,22 @@ impl SharedConfig {
         Ok(())
     }
 
-    /// Forget an unmounted device in the state config.
-    pub fn forget_volume(&self, device: &str) -> Result<(), String> {
+    /// Forget an unmounted volume in the state config.
+    ///
+    /// Removes both the legacy device-path entry and the stable `uuid=`
+    /// entry when the UUID is known, so a volume remembered before the UUID
+    /// migration is fully forgotten by either identifier.
+    pub fn forget_volume(&self, device: &str, uuid: Option<&str>) -> Result<(), String> {
         let Some(path) = &self.state_path else {
             return Ok(());
         };
+        let uuid_entry = uuid.map(|u| format!("uuid={u}"));
         let _save = self.state_save.lock().unwrap_or_else(|e| e.into_inner());
         let snapshot = {
             let state = self.state.read().unwrap_or_else(|e| e.into_inner());
             let mut snapshot = state.clone();
             if let Some(volumes) = &mut snapshot.volumes {
-                volumes.retain(|v| v != device);
+                volumes.retain(|v| *v != device && uuid_entry.as_deref() != Some(v.as_str()));
             }
             snapshot
         };
@@ -452,6 +475,95 @@ mod tests {
         assert_eq!(c.snapshot_interval(), 120);
         assert!(c.set("excludes", "**/.git/**, **/node_modules/**").is_ok());
         assert_eq!(c.scan().excludes, vec!["**/.git/**", "**/node_modules/**"]);
+    }
+
+    fn cfg_with_state(path: std::path::PathBuf) -> SharedConfig {
+        SharedConfig::new(ConfigInit {
+            scan: ScanConfig::default(),
+            scan_interval: 900,
+            snapshot_interval: 300,
+            evict_idle_secs: 120,
+            snapshot: None,
+            watch: true,
+            ntfs: true,
+            ntfs_remount_readonly: Vec::new(),
+            log_level: LogLevel::Info,
+            background_opacity: 0.75,
+            candidate_index: true,
+            state: FileConfig::default(),
+            state_path: Some(path),
+        })
+    }
+
+    #[test]
+    fn remembered_volumes_store_the_stable_uuid_form() {
+        // Marketplace finding (2026-12-04): a volatile device path must not be
+        // the remembered identity, or a reconnect can authorize a different
+        // drive under the same name. A known UUID is stored as `uuid=<uuid>`
+        // and replaces any legacy path entry for the same volume.
+        let dir = std::env::temp_dir().join(format!("omavry-uuid-remember-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.toml");
+        let config = cfg_with_state(path.clone());
+
+        config
+            .remember_volume("/dev/sdb1", Some("AAAA-BBBB"))
+            .unwrap();
+        assert_eq!(config.remembered_volumes(), vec!["uuid=AAAA-BBBB"]);
+
+        // Re-remembering with the device path (an earlier boot's legacy
+        // record) must not duplicate the volume or reintroduce the path.
+        config
+            .remember_volume("/dev/sdb1", Some("AAAA-BBBB"))
+            .unwrap();
+        assert_eq!(config.remembered_volumes(), vec!["uuid=AAAA-BBBB"]);
+
+        // A round-trip through the state file keeps the stable form and passes
+        // validation on load.
+        let reloaded_state = FileConfig::load(&path).unwrap();
+        assert_eq!(
+            reloaded_state.volumes.as_deref(),
+            Some(&["uuid=AAAA-BBBB".to_string()][..])
+        );
+
+        // Forgetting by device path with the UUID removes the entry.
+        let config = cfg_with_state(path.clone());
+        config.state.write().unwrap().volumes = reloaded_state.volumes.clone();
+        config
+            .forget_volume("/dev/sdb1", Some("AAAA-BBBB"))
+            .unwrap();
+        assert!(config.remembered_volumes().is_empty());
+        assert!(
+            FileConfig::load(&path)
+                .unwrap()
+                .volumes
+                .as_deref()
+                .unwrap()
+                .is_empty()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_legacy_device_path_entry_is_forgotten_by_either_form() {
+        let dir = std::env::temp_dir().join(format!("omavry-legacy-forget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.toml");
+        let config = cfg_with_state(path);
+
+        // A pre-migration state only knows the device path.
+        config.remember_volume("/dev/sdc1", None).unwrap();
+        assert_eq!(config.remembered_volumes(), vec!["/dev/sdc1"]);
+        // Forgetting with the resolved UUID removes the legacy entry too.
+        config
+            .forget_volume("/dev/sdc1", Some("EEEE-FFFF"))
+            .unwrap();
+        assert!(config.remembered_volumes().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
