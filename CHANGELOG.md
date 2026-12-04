@@ -6,6 +6,8 @@ Notable changes to `omavrything`. The format follows
 
 ## [Unreleased]
 
+## [0.2.9] — 2026-12-04
+
 ### Fixed
 
 - **Upgrades and release generation no longer destroy the last good copy before
