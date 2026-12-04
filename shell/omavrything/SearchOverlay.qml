@@ -215,6 +215,31 @@ Item {
       root.shell.hide((root.manifest && root.manifest.id) || "omavrything")
   }
 
+  // System-daemon setup (marketplace finding, 2026-12-04): the plugin never
+  // raises the polkit prompt on its own, so while the daemon is unavailable the
+  // settings panel offers an explicit "Set up" action that runs bootstrap.sh.
+  property string daemonSetupState: "idle" // idle | running | failed
+  property string daemonSetupError: ""
+  readonly property string pluginRoot: {
+    var u = Qt.resolvedUrl(".").toString()
+    if (u.indexOf("file://") === 0) u = u.substring(7)
+    // This file lives at <plugin>/shell/omavrything/SearchOverlay.qml.
+    return u.substring(0, u.lastIndexOf("shell/omavrything/"))
+  }
+  readonly property string bootstrapScript: pluginRoot + "scripts/bootstrap.sh"
+  readonly property string bootstrapScriptFallback:
+    (Quickshell.env("HOME") || "") + "/.config/omarchy/plugins/tech.alatcerdas.omavrything/scripts/bootstrap.sh"
+
+  // Run the system-daemon setup on explicit request. bootstrap.sh is a no-op
+  // when the daemon is already installed; `--force` re-raises the prompt after
+  // a previous dismissal.
+  function runDaemonSetup() {
+    if (root.daemonSetupState === "running") return
+    root.daemonSetupState = "running"
+    root.daemonSetupError = ""
+    daemonSetupProc.running = true
+  }
+
   // Open the settings menu and load the current daemon configuration.
   function openSettings() {
     root.settingsOpen = true
@@ -554,6 +579,35 @@ Item {
       root.daemonAvailable = sock.connected
       if (!sock.connected) root.pendingQuerySeqs = []
       if (sock.connected && root.opened) root.rebuild()
+    }
+  }
+
+  // Set up the system daemon (explicit user action from the settings panel).
+  // Same script resolution as Service.qml: the resolved plugin dir first, then
+  // the standard `omarchy plugin add` location. Exit 126 = prompt dismissed.
+  Process {
+    id: daemonSetupProc
+    command: ["sh", "-c",
+      "s=\"$1\"; [ -f \"$s\" ] || s=\"$2\"; exec sh \"$s\" \"$3\"",
+      "bootstrap", root.bootstrapScript, root.bootstrapScriptFallback, "--force"]
+    stdout: StdioCollector { waitForEnd: true }
+    stderr: StdioCollector { id: daemonSetupStderr; waitForEnd: true }
+    onExited: function(exitCode) {
+      if (exitCode === 0) {
+        root.daemonSetupState = "idle"
+        // Re-load the settings data: the socket probe flips `daemonAvailable`
+        // on its next tick, and this refreshes the version footer and volume
+        // list immediately so the row reflects the new state.
+        root.openSettings()
+      } else {
+        root.daemonSetupState = "failed"
+        if (exitCode === 126) {
+          root.daemonSetupError = "Authentication dismissed"
+        } else {
+          var err = String(daemonSetupStderr.text || "").trim()
+          root.daemonSetupError = err !== "" ? err : ("Setup failed (" + exitCode + ")")
+        }
+      }
     }
   }
 
@@ -1109,6 +1163,56 @@ Item {
                   hoverEnabled: true
                   cursorShape: Qt.PointingHandCursor
                   onClicked: root.closeSettings()
+                }
+              }
+            }
+
+            // System-daemon setup: offered only while the daemon is
+            // unavailable, and only ever run on an explicit click (the plugin
+            // never raises the pkexec prompt on its own; marketplace finding,
+            // 2026-12-04).
+            Item {
+              width: parent.width
+              height: root.rowHeight
+              visible: !root.daemonAvailable
+
+              Text {
+                width: root.nameWidth
+                anchors.left: parent.left
+                anchors.verticalCenter: parent.verticalCenter
+                text: "System daemon"
+                color: root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+              }
+
+              Text {
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                text: {
+                  if (root.daemonSetupState === "running") return "Setting up…"
+                  if (root.daemonSetupState === "failed") {
+                    return root.daemonSetupError !== "" ? root.daemonSetupError : "Setup failed"
+                  }
+                  return "Not installed — click to set up"
+                }
+                textFormat: Text.PlainText
+                color: root.foreground
+                opacity: {
+                  if (root.daemonSetupState === "running") return 0.6
+                  if (root.daemonSetupState === "failed") return 0.85
+                  return setupMouse.containsMouse ? 0.95 : 0.6
+                }
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+
+                MouseArea {
+                  id: setupMouse
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: root.daemonSetupState === "running"
+                    ? Qt.BusyCursor : Qt.PointingHandCursor
+                  onClicked: root.runDaemonSetup()
                 }
               }
             }

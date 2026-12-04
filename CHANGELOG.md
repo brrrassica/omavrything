@@ -114,6 +114,29 @@ Notable changes to `omavrything`. The format follows
   binaries are now staged into a root-owned `0700` directory and the staged
   copies — the exact bytes that were hashed — are what gets installed.
 
+- **The plugin no longer raises the pkexec prompt on its own** (marketplace
+  finding, 2026-12-04, hardening). `Service.qml` used to run the bootstrap on
+  every shell start until the daemon was installed, so any user-level malware
+  could simply wait for the routine prompt and swap what the plugin executes
+  as root. The setup now runs only from explicit user actions: a new
+  "System daemon" row in the search overlay's settings panel (shown while the
+  daemon is unavailable) or the `setup` IPC.
+
+- **The raw MFT reader refuses images that are mostly unparseable**
+  (marketplace finding, 2026-12-04, hardening). A drive carrying a remembered
+  NTFS UUID is mounted and its MFT parsed unattended, so a crafted image can
+  reach the parser without a prompt. Enumeration now tracks the
+  fixup/parse-failure rate and aborts with an error past a majority (all-zero
+  never-used records are excluded, so sparse real volumes are unaffected),
+  and a deterministic mutation-fuzz test drives `open` + `enumerate` with
+  hundreds of corrupted images to assert the parser never panics.
+
+- **`restart-all.sh --sudo` states that it executes the local build as root**
+  (marketplace finding, 2026-12-04, accepted for the developer workflow). The
+  script prints a warning before the escalated exec; the repo tree is
+  developer-writable and a `--sudo` run deliberately executes its own build,
+  so digest verification is not applicable there.
+
 ## [0.2.8] — 2026-11-21
 
 ### Fixed

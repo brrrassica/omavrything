@@ -151,7 +151,20 @@ impl<R: Read + Seek> NtfsVolume<R> {
     /// The MFT is read in bounded chunks rather than all at once, so a
     /// multi-gigabyte MFT does not have to be resident. A partial record at a
     /// chunk boundary is carried into the next chunk.
+    ///
+    /// The enumeration is also the guard against hostile images (marketplace
+    /// finding, 2026-12-04: a drive carrying a remembered NTFS UUID is mounted
+    /// and its MFT parsed unattended). A genuine MFT parses almost entirely;
+    /// junk — corruption, or an image crafted to confuse the parser — fails
+    /// fixups and record parsing almost entirely. Once enough records have
+    /// been seen, a failure rate above [`MAX_ANOMALY_FRACTION_PCT`] aborts the
+    /// enumeration with an error instead of indexing whatever a crafted image
+    /// happens to yield. All-zero records are never-used records, on which
+    /// fixups legitimately fail, and are not counted as anomalies.
     pub fn enumerate(&mut self) -> io::Result<Vec<NtfsEntry>> {
+        const MIN_RECORDS_FOR_ANOMALY_CHECK: u64 = 16;
+        const MAX_ANOMALY_FRACTION_PCT: u64 = 50;
+
         let sector = self.boot.bytes_per_sector as usize;
         let record_size = self.record_size as usize;
         let cluster = self.boot.cluster_size();
@@ -162,6 +175,8 @@ impl<R: Read + Seek> NtfsVolume<R> {
         let chunk_bytes = (Self::MFT_CHUNK_BYTES / record_size).max(1) * record_size;
         let mut buf: Vec<u8> = Vec::new();
         let mut number: u64 = 0;
+        let mut records_seen: u64 = 0;
+        let mut anomalies: u64 = 0;
         for &(lcn, len) in &self.mft_runs {
             let run_bytes = len.checked_mul(cluster).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "MFT run length overflow")
@@ -189,11 +204,35 @@ impl<R: Read + Seek> NtfsVolume<R> {
                     number += 1;
                     let mut rec = buf[pos..pos + record_size].to_vec();
                     pos += record_size;
-                    if !mft::apply_fixups(&mut rec, sector) {
+                    records_seen += 1;
+                    // The kill switch: past a minimum sample, a majority of
+                    // unparseable records means this is not a volume worth
+                    // indexing. Checked before the anomaly bookkeeping below,
+                    // which `continue`s past it.
+                    if records_seen >= MIN_RECORDS_FOR_ANOMALY_CHECK
+                        && anomalies * 100 > records_seen * MAX_ANOMALY_FRACTION_PCT
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "MFT is mostly unparseable; refusing to index a corrupt or hostile volume",
+                        ));
+                    }
+                    // A never-used record is all zero: fixups legitimately
+                    // fail on it, and it says nothing about the volume's
+                    // integrity. Skip it without counting an anomaly.
+                    if rec.iter().all(|&b| b == 0) {
                         continue;
                     }
-                    let Some(parsed) = mft::parse_record(&rec, n) else {
+                    if !mft::apply_fixups(&mut rec, sector) {
+                        anomalies += 1;
                         continue;
+                    }
+                    let parsed = match mft::parse_record(&rec, n) {
+                        Some(parsed) => parsed,
+                        None => {
+                            anomalies += 1;
+                            continue;
+                        }
                     };
                     if !parsed.in_use {
                         continue;
@@ -277,6 +316,69 @@ mod tests {
     use super::*;
     use crate::image::build_test_image;
     use std::io::Cursor;
+
+    /// The fixture's layout (private constants in `image.rs`): the MFT starts
+    /// at LCN 4 with 4 KiB clusters, records are 1024 bytes, and the MFT is 8
+    /// clusters = 32 records.
+    const MFT_OFFSET: usize = 4 * 4096;
+    const RECORD: usize = 1024;
+    const RECORDS: usize = 32;
+
+    #[test]
+    fn a_mostly_garbage_mft_is_rejected_not_indexed() {
+        // Marketplace finding (2026-12-04): a hostile image that carries a
+        // remembered UUID is mounted and parsed unattended. Junk records must
+        // not be silently indexed; past the anomaly threshold the enumeration
+        // is refused outright.
+        let mut image = build_test_image();
+        for r in 1..RECORDS {
+            let off = MFT_OFFSET + r * RECORD;
+            for b in &mut image[off..off + RECORD] {
+                *b = 0xA5;
+            }
+        }
+        let mut volume = NtfsVolume::open(Cursor::new(image)).unwrap();
+        let err = volume.enumerate().unwrap_err();
+        assert!(err.to_string().contains("unparseable"));
+    }
+
+    #[test]
+    fn mostly_zero_records_do_not_trip_the_anomaly_kill_switch() {
+        // A real, sparsely populated MFT is mostly never-used (all-zero)
+        // records, on which fixups legitimately fail. They must not count as
+        // anomalies, or normal volumes would be refused.
+        let image = build_test_image(); // records 0, 5, 24, 25, 26 only
+        let mut volume = NtfsVolume::open(Cursor::new(image)).unwrap();
+        assert!(volume.enumerate().is_ok());
+    }
+
+    #[test]
+    fn mutated_images_never_panic_the_enumerator() {
+        // Deterministic mutation fuzzing (marketplace finding, 2026-12-04):
+        // a hostile image can reach this parser unattended, so the only
+        // contract under arbitrary input is "never panic" — Ok or Err are both
+        // acceptable. xorshift with a fixed per-case seed keeps failures
+        // reproducible: when this finds a panic, re-run that case number.
+        let base = build_test_image();
+        for case in 0..300u64 {
+            let mut seed = 0x0DDB_1A5E_5BAD_5EED ^ case.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut next = move || {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed
+            };
+            let mut image = base.clone();
+            let mutations = 1 + (next() as usize) % 96;
+            for _ in 0..mutations {
+                let idx = (next() as usize) % image.len();
+                image[idx] = (next() & 0xFF) as u8;
+            }
+            if let Ok(mut volume) = NtfsVolume::open(Cursor::new(image)) {
+                let _ = volume.enumerate();
+            }
+        }
+    }
 
     #[test]
     fn enumerates_a_synthetic_volume() {
