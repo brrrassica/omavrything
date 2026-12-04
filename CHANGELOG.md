@@ -85,8 +85,34 @@ Notable changes to `omavrything`. The format follows
   remembered entries are resolved against a live block probe, and an entry
   that matches nothing (device gone, or its name reused by a different drive)
   is skipped instead of being mounted or indexed. Legacy device-path entries
-  are honored only while that exact device is currently detected and are then
-  migrated to the UUID form; unmount forgets both forms.
+  are honored only while that exact device is currently detected, still has no
+  filesystem UUID (the only case in which a path entry was ever recorded), and
+  are then migrated to the UUID form; unmount forgets both forms.
+
+- **The D-Bus mount handlers are admission-controlled like ListVolumes**
+  (marketplace finding, 2026-12-04, same class as 2026-12-02). Mounting now
+  decides admission (`volumes::admit_mount`) before any blocking task is
+  submitted: a duplicate request for a volume already being mounted, and a
+  request beyond the small global concurrency bound, are rejected busy and
+  queue no work, instead of stacking unbounded udisks/`MFT`/rescan jobs.
+  The `blkid` probes in the mount paths (`list_ntfs_partitions`) run on the
+  blocking pool rather than directly on the few async D-Bus workers, where a
+  slow device previously wedged every method, including unauthenticated
+  `GetStatus`.
+
+- **Toggling NTFS support can no longer stack full indexing passes**
+  (marketplace finding, 2026-12-04). `set_config("ntfs")` spawned a startup
+  thread per call, each enumerating every partition and running an unbounded
+  MFT enumeration per volume; concurrent toggles now share a single pass
+  (guarded by an atomic that a panic also resets) and later toggles are
+  no-ops.
+
+- **The installer verifies and installs the same bytes** (marketplace finding,
+  2026-12-04, TOCTOU). `install.sh` hashed the binaries in the invoking user's
+  directory and then installed them as root, leaving a window in which a
+  user-level process could swap the bytes between the check and the copy. The
+  binaries are now staged into a root-owned `0700` directory and the staged
+  copies — the exact bytes that were hashed — are what gets installed.
 
 ## [0.2.8] — 2026-11-21
 

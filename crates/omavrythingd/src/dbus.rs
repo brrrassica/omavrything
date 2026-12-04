@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -66,6 +67,22 @@ impl Manager {
         }
     }
 }
+
+/// Reset the `STARTUP_RUNNING` flag when the NTFS startup thread ends, whether
+/// it finished, returned early, or panicked (a leaked flag would permanently
+/// disable the pass; the hotplug monitor's `RUNNING` never resets because that
+/// thread is meant to run forever).
+struct ResetStartupFlag;
+
+impl Drop for ResetStartupFlag {
+    fn drop(&mut self) {
+        NTFS_STARTUP_RUNNING.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Only one NTFS startup pass may run at a time, however often the setting is
+/// toggled (see `set_config`).
+static NTFS_STARTUP_RUNNING: AtomicBool = AtomicBool::new(false);
 
 #[interface(name = "tech.alatcerdas.omavrything.Manager")]
 impl Manager {
@@ -222,6 +239,15 @@ impl Manager {
         // present; disabling it only records the preference (nothing is
         // unmounted).
         if key == "ntfs" && self.config.ntfs() {
+            // The startup pass enumerates every partition and runs an unbounded
+            // MFT enumeration per volume, so it must never stack: a burst of
+            // toggles starts at most one pass (the same RUNNING pattern as the
+            // hotplug monitor; marketplace finding, 2026-12-04). A toggle while
+            // a pass runs is a no-op — the running pass already sees the
+            // enabled preference through the shared config.
+            if NTFS_STARTUP_RUNNING.swap(true, Ordering::SeqCst) {
+                return Ok(());
+            }
             let ownership = Arc::new(std::sync::Mutex::new(crate::ntfs::MountOwnership::load(
                 crate::ntfs::default_ownership_path(),
             )));
@@ -229,7 +255,10 @@ impl Manager {
             let policy = Arc::clone(&self.policy);
             let config = Arc::clone(&self.config);
             crate::spawn_thread("ntfs-startup", crate::CONTROL_STACK, move || {
-                crate::run_ntfs_startup(index, policy, config, ownership)
+                // A panic in the pass must not leave the flag set forever,
+                // which would silently disable every later toggle.
+                let _reset = ResetStartupFlag;
+                crate::run_ntfs_startup(index, policy, config, ownership);
             });
             self.index.touch();
         }
@@ -328,6 +357,20 @@ impl Manager {
     ) -> zbus::fdo::Result<String> {
         authorize(&header, connection, polkit::ACTION).await?;
         let device = PathBuf::from(device);
+        // Admit before any blocking work (same class as the ListVolumes
+        // finding, 2026-12-02): a rejected or duplicate request must queue no
+        // blocking task at all, and at most a small constant number of mount
+        // operations may run concurrently. The guard is held for the whole
+        // request, including the rescan walk.
+        let _mount = match volumes::admit_mount(&device.to_string_lossy()) {
+            volumes::MountAdmission::Admitted(guard) => guard,
+            volumes::MountAdmission::Busy => {
+                return Err(zbus::fdo::Error::LimitsExceeded(format!(
+                    "a mount for {} is already in progress; retry shortly",
+                    device.display()
+                )));
+            }
+        };
         let probe_device = device.clone();
         let fstype = tokio::task::spawn_blocking(move || volumes::probe_fstype(&probe_device))
             .await
@@ -346,15 +389,21 @@ impl Manager {
         }
 
         if is_ntfs {
-            let partition = omavrything_ntfs::list_ntfs_partitions()
-                .into_iter()
-                .find(|p| p.device == device)
-                .ok_or_else(|| {
-                    zbus::fdo::Error::InvalidArgs(format!(
-                        "no NTFS partition at {}",
-                        device.display()
-                    ))
-                })?;
+            // `list_ntfs_partitions` shells out to `blkid` (bounded by a 5 s
+            // kill timeout): never run it on the async workers, which are few
+            // and shared with unauthenticated methods (marketplace finding,
+            // 2026-12-04).
+            let probe_device = device.clone();
+            let partition = tokio::task::spawn_blocking(move || {
+                omavrything_ntfs::list_ntfs_partitions()
+                    .into_iter()
+                    .find(|p| p.device == probe_device)
+            })
+            .await
+            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?
+            .ok_or_else(|| {
+                zbus::fdo::Error::InvalidArgs(format!("no NTFS partition at {}", device.display()))
+            })?;
             let index = Arc::clone(&self.index);
             let policy = Arc::clone(&self.policy);
             let partition_uuid = partition.uuid.clone();
@@ -425,12 +474,32 @@ impl Manager {
         #[zbus(connection)] connection: &zbus::Connection,
     ) -> zbus::fdo::Result<String> {
         authorize(&header, connection, polkit::ACTION).await?;
-        let partition = omavrything_ntfs::list_ntfs_partitions()
-            .into_iter()
-            .find(|p| p.uuid.as_deref() == Some(uuid.as_str()))
-            .ok_or_else(|| {
-                zbus::fdo::Error::InvalidArgs(format!("no NTFS partition with uuid {uuid}"))
-            })?;
+        // Admit before any blocking work, keyed by the stable UUID the caller
+        // asked for (marketplace finding, 2026-12-04): a duplicate request for
+        // a volume already being mounted queues no blocking task. The key
+        // differs from `mount_volume`'s device-path key, but the global
+        // concurrency bound in `admit_mount` still applies to both.
+        let _mount = match volumes::admit_mount(&format!("uuid={uuid}")) {
+            volumes::MountAdmission::Admitted(guard) => guard,
+            volumes::MountAdmission::Busy => {
+                return Err(zbus::fdo::Error::LimitsExceeded(format!(
+                    "a mount for the volume {uuid} is already in progress; retry shortly"
+                )));
+            }
+        };
+        // `list_ntfs_partitions` shells out to `blkid`: never run it on the
+        // async workers (marketplace finding, 2026-12-04).
+        let wanted = uuid.clone();
+        let partition = tokio::task::spawn_blocking(move || {
+            omavrything_ntfs::list_ntfs_partitions()
+                .into_iter()
+                .find(|p| p.uuid.as_deref() == Some(wanted.as_str()))
+        })
+        .await
+        .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?
+        .ok_or_else(|| {
+            zbus::fdo::Error::InvalidArgs(format!("no NTFS partition with uuid {uuid}"))
+        })?;
 
         let index = Arc::clone(&self.index);
         let policy = Arc::clone(&self.policy);

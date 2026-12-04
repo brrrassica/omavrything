@@ -491,11 +491,12 @@ fn run_startup(
 ///
 /// Entries are resolved against a live block probe before anything is mounted
 /// (marketplace finding, 2026-12-04): a `uuid=<uuid>` entry matches the volume
-/// carrying that filesystem UUID, which is stable across reconnects, while a
-/// legacy bare `/dev/...` entry matches that exact device path only while it
-/// is currently detected — and is then migrated to the UUID form. A remembered
-/// entry that matches nothing (device gone, or the name reused by a different
-/// drive) is skipped instead of being mounted.
+/// carrying that filesystem UUID, which is stable across reconnects. A legacy
+/// bare `/dev/...` entry was only ever recorded for a volume whose filesystem
+/// had **no** UUID, so it is honored only while the device at that path is
+/// currently detected *and still has no UUID* — a different drive that took
+/// over the device name is skipped (and so is the migration). A remembered
+/// entry that matches nothing is skipped instead of being mounted.
 fn run_remembered_volumes(
     index: Arc<IndexManager>,
     config: Arc<SharedConfig>,
@@ -530,6 +531,18 @@ fn run_remembered_volumes(
             );
             continue;
         };
+        // A legacy path entry was recorded only because the original volume's
+        // filesystem had no UUID. A device that now reports a UUID is a
+        // different volume that took over the device name: never mount it on
+        // the strength of a remembered path (marketplace finding, 2026-12-04).
+        if !by_uuid && volume.uuid.is_some() {
+            warn!(
+                entry = %entry,
+                uuid = %volume.uuid.as_deref().unwrap_or_default(),
+                "volumes: remembered device path now belongs to a different volume; skipping"
+            );
+            continue;
+        }
         // NTFS is handled by the NTFS startup pass (its policy remembers UUIDs).
         if volume.is_ntfs() {
             continue;
