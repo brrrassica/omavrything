@@ -19,10 +19,8 @@ mod udisks;
 mod volumes;
 
 use std::collections::HashSet;
-use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -702,19 +700,13 @@ fn prepare_socket(path: &Path) -> io::Result<()> {
         // connect; otherwise the socket would be root-only and the shell plugin
         // could not search.
         let (uid, gid) = match peer::group_gid(SOCKET_GROUP) {
-            Some(gid) => (!0 as libc::uid_t, gid),
+            Some(gid) => (u32::MAX, gid),
             None => match sudo_invoker() {
                 Some(owner) => owner,
                 None => return Ok(()),
             },
         };
-        let c = CString::new(path.as_os_str().as_bytes())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "socket path has NUL"))?;
-        // SAFETY: `c` is a valid NUL-terminated path.
-        let rc = unsafe { libc::chown(c.as_ptr(), uid, gid) };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
-        }
+        std::os::unix::fs::chown(path, Some(uid), Some(gid))?;
     }
     Ok(())
 }
@@ -1299,16 +1291,20 @@ fn install_shutdown_handler(
     snapshot: Option<PathBuf>,
     socket: PathBuf,
 ) {
-    let mut fds = [0i32; 2];
-    // SAFETY: `fds` is a valid 2-element array for `pipe`.
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        error!(
-            error = %io::Error::last_os_error(),
-            "failed to create shutdown pipe"
-        );
-        return;
-    }
-    SHUTDOWN_PIPE.store(fds[1], Ordering::Relaxed);
+    // A safe connected socket pair (std has no safe `pipe(2)` here): the
+    // reader end is owned by the shutdown thread, the writer fd is stored for
+    // the async-signal-safe handler. The writer is leaked deliberately so the
+    // fd stays valid for the daemon's lifetime; dropping it would close the
+    // connection out from under the handler.
+    let (mut reader, writer) = match std::os::unix::net::UnixStream::pair() {
+        Ok(ends) => ends,
+        Err(err) => {
+            error!(error = %err, "failed to create shutdown pipe");
+            return;
+        }
+    };
+    SHUTDOWN_PIPE.store(writer.as_raw_fd(), Ordering::Relaxed);
+    std::mem::forget(writer);
     let handler: extern "C" fn(libc::c_int) = handle_shutdown_signal;
     // SAFETY: `handle_shutdown_signal` is a valid signal handler.
     unsafe {
@@ -1316,21 +1312,15 @@ fn install_shutdown_handler(
         libc::signal(libc::SIGINT, handler as libc::sighandler_t);
     }
 
-    let read_fd = fds[0];
     spawn_thread("omavry-shutdown", CONTROL_STACK, move || {
         let mut byte = [0u8; 1];
+        use std::io::Read;
         loop {
-            // SAFETY: `read_fd` is a valid pipe read end and `byte` is 1 byte.
-            let n = unsafe { libc::read(read_fd, byte.as_mut_ptr() as *mut libc::c_void, 1) };
-            if n == 1 {
-                break;
-            }
-            if n < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return;
+            match reader.read(&mut byte) {
+                Ok(1) => break,
+                Ok(_) => break,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return,
             }
         }
         info!("shutdown signal received");
