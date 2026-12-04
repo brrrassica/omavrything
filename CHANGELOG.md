@@ -59,6 +59,16 @@ Notable changes to `omavrything`. The format follows
   so `smbfs`, `cephfs`, `ncpfs`, and `fuse.gocryptfs` are excluded from
   auto-indexing as documented.
 
+- **Volume probe admission is bounded before any blocking task is submitted**
+  (marketplace verification finding, 2026-12-02). The D-Bus `ListVolumes`
+  handler used to spawn a blocking task for every request and only then learn,
+  inside the pool, that the request should have been served from the cache or
+  rejected as busy, so a request burst queued one blocking job per call. It now
+  decides admission (fresh cache, join the in-flight probe, or busy) while
+  still holding the probe-state lock, and only admitted callers submit a
+  blocking task — at most one probe runner plus a bounded number of waiters.
+  A cancelled waiter releases its slot via a guard instead of leaking capacity.
+
 ## [0.2.8] — 2026-11-21
 
 ### Fixed
