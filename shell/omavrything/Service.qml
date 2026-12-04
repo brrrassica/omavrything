@@ -2,20 +2,24 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 
-// Headless service that owns the plugin's persistent IPC target and bootstraps
-// the system daemon on first run.
+// Headless service that owns the plugin's persistent IPC target.
 //
 // A service is loaded at startup, so the target exists before the overlay is
 // ever summoned. `focus` summons the overlay, whose open() focuses the input.
 // The target and the summoned id are both the manifest plugin id.
 //
-// On first start, if the system daemon is not installed, this service runs
-// scripts/bootstrap.sh, which escalates to root with pkexec (the Omarchy polkit
-// agent — the omarchy.polkit shell plugin — shows the authentication dialog) and
-// installs the systemd daemon, the omavrything user/group, and the D-Bus/polkit
-// policy. The user authenticates once; no terminal and no manual command is
-// required. NTFS indexing works out of the box because the system daemon keeps
-// its capabilities.
+// The service does NOT run scripts/bootstrap.sh on its own: that would raise
+// the pkexec authentication dialog on every shell start until the daemon is
+// installed, and any user-level malware could wait for that routine prompt and
+// swap the installer the plugin runs as root (marketplace finding, 2026-12-04).
+// The system daemon is instead set up from the search overlay's settings panel
+// ("System daemon" row, visible while the daemon is unavailable) or the `setup`
+// IPC below — both explicit user actions. bootstrap.sh escalates to root with
+// pkexec (the Omarchy polkit agent — the omarchy.polkit shell plugin — shows
+// the authentication dialog) and installs the systemd daemon, the omavrything
+// user/group, and the D-Bus/polkit policy. The user authenticates once; no
+// terminal and no manual command is required. NTFS indexing works out of the
+// box because the system daemon keeps its capabilities.
 Item {
   id: root
 
@@ -37,24 +41,18 @@ Item {
   readonly property string bootstrapScript: pluginDir + "../../scripts/bootstrap.sh"
   readonly property string bootstrapScriptFallback: homePluginDir + "scripts/bootstrap.sh"
 
-  // Guards against re-prompting on every shell restart within a session.
-  property bool bootstrapAttempted: false
+  // Guards against re-running while an attempt is in flight. A dismissed
+  // prompt must never be re-raised automatically (marketplace finding,
+  // 2026-12-04); the setup is only ever started by explicit user actions (the
+  // settings panel or the `setup` IPC).
   property bool bootstrapRunning: false
   property string bootstrapError: ""
   property string bootstrapArg: ""
 
-  // Run the bootstrap once per shell session. bootstrap.sh itself is a no-op
-  // when the daemon is already installed or a previous prompt was dismissed.
-  function ensureDaemon() {
-    if (root.bootstrapAttempted || root.bootstrapRunning) return
-    root.bootstrapAttempted = true
-    root.runBootstrap("")
-  }
-
-  // Retry the setup, ignoring a previous dismissal (the `setup` IPC).
+  // Retry the setup (the `setup` IPC / the settings panel), ignoring a previous
+  // dismissal: this is only ever invoked by an explicit user action.
   function retrySetup() {
     if (root.bootstrapRunning) return
-    root.bootstrapAttempted = true
     root.runBootstrap("--force")
   }
 
@@ -66,7 +64,8 @@ Item {
     bootstrapProcess.running = true
   }
 
-  Component.onCompleted: root.ensureDaemon()
+  // No automatic bootstrap: see the header comment. The setup runs only from
+  // the settings panel or the `setup` IPC, i.e. when the user asks for it.
 
   // The escalation. pkexec shows the Omarchy polkit dialog; the installer runs
   // as root. Exit 126 means the user dismissed the prompt.

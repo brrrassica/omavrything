@@ -53,6 +53,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 log() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33m==>\033[0m %s\n' "$*" >&2; }
 die() {
   printf '\033[1;31m==>\033[0m %s\n' "$*" >&2
   exit 1
@@ -137,6 +138,13 @@ if [[ "$sudo_daemon" == 1 ]]; then
   # so the backgrounded sudo below does not need to prompt.
   ensure_sudo
   log "starting daemon as root (sudo)"
+  # The binary is the local build in the repo tree, which is writable by the
+  # invoking user and is not the digest-verified release artifact. sudo then
+  # executes those bytes as root; anyone who can write to the tree can swap
+  # them, so say so explicitly (marketplace finding, 2026-12-04 — accepted for
+  # the developer workflow: the developer deliberately escalates, and the same
+  # write access could edit this script anyway).
+  warn "executing the unverified local build $here/bin/omavrythingd as root"
   daemon_args=(--root "$HOME" --socket "$sock" "${daemon_args[@]}")
   sudo nohup "$here/bin/omavrythingd" "${daemon_args[@]}" >"$log_file" 2>&1 &
 else

@@ -283,6 +283,81 @@ pub fn wait_shared_probe(guard: WaiterGuard) -> VolumesProbe {
     result
 }
 
+/// The filesystem UUID of `device` from a block probe, if any.
+///
+/// Used when persisting a remembered volume: the stable UUID is stored instead
+/// of the volatile device path (marketplace finding, 2026-12-04).
+pub fn uuid_for_device(device: &Path) -> Option<String> {
+    list_block_volumes()
+        .into_iter()
+        .find(|v| v.device == device)
+        .and_then(|v| v.uuid)
+}
+
+/// Concurrent mount/index operations admitted across the D-Bus mount handlers.
+/// A mount request runs unbounded work (a udisks2 mount plus a full rescan
+/// walk, or a raw-device MFT enumeration), so both the per-device duplicates
+/// and the global concurrency must be bounded **before** any blocking task is
+/// submitted (same class as the ListVolumes finding, 2026-12-02).
+const MAX_CONCURRENT_MOUNTS: usize = 2;
+
+struct MountState {
+    /// Keys of the volumes with an admitted, still-running mount operation.
+    /// A `Vec` because the bound is a small constant (linear scan) and a
+    /// const-initialised static is needed.
+    in_flight: Vec<String>,
+}
+
+static MOUNT_STATE: Mutex<MountState> = Mutex::new(MountState {
+    in_flight: Vec::new(),
+});
+
+/// The admission decision for one mount request, made **before** any blocking
+/// task is submitted.
+pub enum MountAdmission {
+    /// The request may run: the guard holds the slot until the request ends.
+    Admitted(MountGuard),
+    /// The bound is reached or the same volume is already being mounted.
+    Busy,
+}
+
+/// A reservation of one admitted mount operation. Dropping it releases the
+/// slot, so a request that is cancelled or errors out cannot leak capacity.
+pub struct MountGuard {
+    key: String,
+}
+
+impl Drop for MountGuard {
+    fn drop(&mut self) {
+        let mut state = MOUNT_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        state.in_flight.retain(|k| k != &self.key);
+    }
+}
+
+/// Decide, under the mount-state lock and before any blocking task exists,
+/// whether one mount request may run. A request is rejected when the same
+/// volume (by key) already has an admitted mount in flight, or when
+/// [`MAX_CONCURRENT_MOUNTS`] operations are running globally: a burst of
+/// requests then queues no work at all instead of one unbounded
+/// mount/rescan/MFT job per call.
+///
+/// The key must identify the *volume*, not the volatile device path, whenever
+/// the caller knows a stable identity (the `uuid=<uuid>` form used by
+/// `mount_ntfs`); callers that only have a device path use that path, which
+/// still bounds duplicates per request. The guard must be held for the whole
+/// request and never passed to another task.
+pub fn admit_mount(key: &str) -> MountAdmission {
+    let mut state = MOUNT_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if state.in_flight.contains(&key.to_string()) || state.in_flight.len() >= MAX_CONCURRENT_MOUNTS
+    {
+        return MountAdmission::Busy;
+    }
+    state.in_flight.push(key.to_string());
+    MountAdmission::Admitted(MountGuard {
+        key: key.to_string(),
+    })
+}
+
 /// Split a device path into its parent and trailing partition number.
 ///
 /// `/dev/sda2` -> (`/dev/sda`, 2); `/dev/nvme0n1p3` -> (`/dev/nvme0n1`, 3);
@@ -555,6 +630,57 @@ TYPE=swap
         state.in_flight = false;
         state.waiters = 0;
         state.cached = None;
+    }
+
+    /// The mount tests share the process-global `MOUNT_STATE`; serialize them
+    /// like the probe tests.
+    static MOUNT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn reset_mount_state() {
+        let mut state = MOUNT_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        state.in_flight.clear();
+    }
+
+    #[test]
+    fn duplicate_mounts_of_the_same_volume_are_rejected() {
+        // Marketplace finding (2026-12-04): a second request for a volume
+        // already being mounted must be rejected before it queues any blocking
+        // work, and the slot must be released when the guard drops.
+        let _serial = MOUNT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_mount_state();
+
+        let guard = match admit_mount("uuid=AAAA-BBBB") {
+            MountAdmission::Admitted(guard) => guard,
+            MountAdmission::Busy => panic!("fresh mount must be admitted"),
+        };
+        assert!(matches!(
+            admit_mount("uuid=AAAA-BBBB"),
+            MountAdmission::Busy
+        ));
+
+        drop(guard);
+        // The slot is free again after the request ended.
+        assert!(matches!(
+            admit_mount("uuid=AAAA-BBBB"),
+            MountAdmission::Admitted(_)
+        ));
+        reset_mount_state();
+    }
+
+    #[test]
+    fn concurrent_mounts_are_globally_bounded() {
+        let _serial = MOUNT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_mount_state();
+
+        let _guards: Vec<MountGuard> = (0..MAX_CONCURRENT_MOUNTS)
+            .map(|i| match admit_mount(&format!("uuid=VOL-{i}")) {
+                MountAdmission::Admitted(guard) => guard,
+                MountAdmission::Busy => panic!("mount {i} must be admitted"),
+            })
+            .collect();
+        // One more distinct volume beyond the global bound is rejected.
+        assert!(matches!(admit_mount("uuid=EXTRA"), MountAdmission::Busy));
+        reset_mount_state();
     }
 
     /// The inline coalescing path used by the tests, equivalent to the

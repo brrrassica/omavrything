@@ -488,32 +488,66 @@ fn run_startup(
 }
 
 /// Mount and index the non-NTFS volumes remembered in the state config.
+///
+/// Entries are resolved against a live block probe before anything is mounted
+/// (marketplace finding, 2026-12-04): a `uuid=<uuid>` entry matches the volume
+/// carrying that filesystem UUID, which is stable across reconnects. A legacy
+/// bare `/dev/...` entry was only ever recorded for a volume whose filesystem
+/// had **no** UUID, so it is honored only while the device at that path is
+/// currently detected *and still has no UUID* — a different drive that took
+/// over the device name is skipped (and so is the migration). A remembered
+/// entry that matches nothing is skipped instead of being mounted.
 fn run_remembered_volumes(
     index: Arc<IndexManager>,
     config: Arc<SharedConfig>,
     events: UnboundedSender<IndexEvent>,
 ) {
-    let devices = config.remembered_volumes();
-    if devices.is_empty() {
+    let entries = config.remembered_volumes();
+    if entries.is_empty() {
         return;
     }
     info!(
-        count = devices.len(),
+        count = entries.len(),
         "volumes: mounting remembered volumes"
     );
-    for device in devices {
-        let device = PathBuf::from(device);
-        let Some(fstype) = volumes::probe_fstype(&device) else {
+    let detected = volumes::list_block_volumes();
+    for entry in entries {
+        let (by_uuid, key) = match entry.split_once('=') {
+            Some(("uuid", uuid)) => (true, uuid),
+            // A legacy bare device path (or an unknown prefix): matched
+            // against the device path and migrated after a successful mount.
+            _ => (false, entry.as_str()),
+        };
+        let Some(volume) = detected.iter().find(|v| {
+            if by_uuid {
+                v.uuid.as_deref() == Some(key)
+            } else {
+                v.device.to_string_lossy() == key
+            }
+        }) else {
             warn!(
-                device = %device.display(),
-                "volumes: remembered device has no filesystem; skipping"
+                entry = %entry,
+                "volumes: remembered volume is not currently detected; skipping"
             );
             continue;
         };
-        // NTFS is handled by the NTFS startup pass (its policy remembers UUIDs).
-        if matches!(fstype.as_str(), "ntfs" | "ntfs3") {
+        // A legacy path entry was recorded only because the original volume's
+        // filesystem had no UUID. A device that now reports a UUID is a
+        // different volume that took over the device name: never mount it on
+        // the strength of a remembered path (marketplace finding, 2026-12-04).
+        if !by_uuid && volume.uuid.is_some() {
+            warn!(
+                entry = %entry,
+                uuid = %volume.uuid.as_deref().unwrap_or_default(),
+                "volumes: remembered device path now belongs to a different volume; skipping"
+            );
             continue;
         }
+        // NTFS is handled by the NTFS startup pass (its policy remembers UUIDs).
+        if volume.is_ntfs() {
+            continue;
+        }
+        let device = volume.device.clone();
         let mount_point = match volumes::mount_generic(&device) {
             Ok(mount_point) => mount_point,
             Err(err) => {
@@ -525,6 +559,20 @@ fn run_remembered_volumes(
                 continue;
             }
         };
+        // A legacy device-path entry has proven itself against the live
+        // probe: migrate it to the stable UUID form so the next start no
+        // longer trusts the path.
+        if !by_uuid {
+            if let Err(e) =
+                config.remember_volume(&device.to_string_lossy(), volume.uuid.as_deref())
+            {
+                warn!(
+                    device = %device.display(),
+                    error = %e,
+                    "volumes: could not migrate the remembered device path to its uuid"
+                );
+            }
+        }
         if index
             .roots()
             .iter()
@@ -532,7 +580,7 @@ fn run_remembered_volumes(
         {
             continue;
         }
-        let kind = omavrything_core::mounts::fs_kind(&fstype);
+        let kind = omavrything_core::mounts::fs_kind(&volume.fstype);
         index.with_index_mut(|idx| idx.add_root(&mount_point, kind));
         let scan = config.scan();
         let sub = ScanConfig {

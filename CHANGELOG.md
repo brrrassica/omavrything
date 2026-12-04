@@ -71,7 +71,143 @@ Notable changes to `omavrything`. The format follows
   blocking task — at most one probe runner plus a bounded number of waiters.
   A cancelled waiter releases its slot via a guard instead of leaking capacity.
 
-## [0.2.8] — 2026-11-21
+- **Bootstrap installs only verified binaries on the normal setup path**
+  (marketplace verification finding, 2026-12-04, medium). `bootstrap.sh`
+  preferred binaries found next to the plugin and passed `--no-verify` to the
+  privileged installer, so any executable dropped into the plugin tree would be
+  installed and run as root. The normal setup path now always fetches and
+  verifies the pinned release asset; a local build is used only with an
+  explicit `--local` developer opt-in.
+
+- **Remembered volumes are identified by their filesystem UUID, not a volatile
+  device path** (marketplace verification finding, 2026-12-04, medium).
+  Mounting through D-Bus stores `uuid=<uuid>` in the state config; at startup
+  remembered entries are resolved against a live block probe, and an entry
+  that matches nothing (device gone, or its name reused by a different drive)
+  is skipped instead of being mounted or indexed. Legacy device-path entries
+  are honored only while that exact device is currently detected, still has no
+  filesystem UUID (the only case in which a path entry was ever recorded), and
+  are then migrated to the UUID form; unmount forgets both forms.
+
+- **The D-Bus mount handlers are admission-controlled like ListVolumes**
+  (marketplace finding, 2026-12-04, same class as 2026-12-02). Mounting now
+  decides admission (`volumes::admit_mount`) before any blocking task is
+  submitted: a duplicate request for a volume already being mounted, and a
+  request beyond the small global concurrency bound, are rejected busy and
+  queue no work, instead of stacking unbounded udisks/`MFT`/rescan jobs.
+  The `blkid` probes in the mount paths (`list_ntfs_partitions`) run on the
+  blocking pool rather than directly on the few async D-Bus workers, where a
+  slow device previously wedged every method, including unauthenticated
+  `GetStatus`.
+
+- **Toggling NTFS support can no longer stack full indexing passes**
+  (marketplace finding, 2026-12-04). `set_config("ntfs")` spawned a startup
+  thread per call, each enumerating every partition and running an unbounded
+  MFT enumeration per volume; concurrent toggles now share a single pass
+  (guarded by an atomic that a panic also resets) and later toggles are
+  no-ops.
+
+- **The installer verifies and installs the same bytes** (marketplace finding,
+  2026-12-04, TOCTOU). `install.sh` hashed the binaries in the invoking user's
+  directory and then installed them as root, leaving a window in which a
+  user-level process could swap the bytes between the check and the copy. The
+  binaries are now staged into a root-owned `0700` directory and the staged
+  copies — the exact bytes that were hashed — are what gets installed.
+
+- **The plugin no longer raises the pkexec prompt on its own** (marketplace
+  finding, 2026-12-04, hardening). `Service.qml` used to run the bootstrap on
+  every shell start until the daemon was installed, so any user-level malware
+  could simply wait for the routine prompt and swap what the plugin executes
+  as root. The setup now runs only from explicit user actions: a new
+  "System daemon" row in the search overlay's settings panel (shown while the
+  daemon is unavailable) or the `setup` IPC.
+
+- **The raw MFT reader refuses images that are mostly unparseable**
+  (marketplace finding, 2026-12-04, hardening). A drive carrying a remembered
+  NTFS UUID is mounted and its MFT parsed unattended, so a crafted image can
+  reach the parser without a prompt. Enumeration now tracks the
+  fixup/parse-failure rate and aborts with an error past a majority (all-zero
+  never-used records are excluded, so sparse real volumes are unaffected),
+  and a deterministic mutation-fuzz test drives `open` + `enumerate` with
+  hundreds of corrupted images to assert the parser never panics.
+
+- **`restart-all.sh --sudo` states that it executes the local build as root**
+  (marketplace finding, 2026-12-04, accepted for the developer workflow). The
+  script prints a warning before the escalated exec; the repo tree is
+  developer-writable and a `--sudo` run deliberately executes its own build,
+  so digest verification is not applicable there.
+
+## [0.2.10] — 2026-12-04
+
+### Fixed
+
+- **Bootstrap installs only verified binaries on the normal setup path**
+  (marketplace verification finding, 2026-12-04, medium). `bootstrap.sh`
+  preferred binaries found next to the plugin and passed `--no-verify` to the
+  privileged installer, so any executable dropped into the plugin tree would be
+  installed and run as root. The normal setup path now always fetches and
+  verifies the pinned release asset; a local build is used only with an
+  explicit `--local` developer opt-in.
+
+- **Remembered volumes are identified by their filesystem UUID, not a volatile
+  device path** (marketplace verification finding, 2026-12-04, medium).
+  Mounting through D-Bus stores `uuid=<uuid>` in the state config; at startup
+  remembered entries are resolved against a live block probe, and an entry
+  that matches nothing (device gone, or its name reused by a different drive)
+  is skipped instead of being mounted or indexed. Legacy device-path entries
+  are honored only while that exact device is currently detected, still has no
+  filesystem UUID (the only case in which a path entry was ever recorded), and
+  are then migrated to the UUID form; unmount forgets both forms.
+
+- **The D-Bus mount handlers are admission-controlled like ListVolumes**
+  (marketplace finding, 2026-12-04, same class as 2026-12-02). Mounting now
+  decides admission (`volumes::admit_mount`) before any blocking task is
+  submitted: a duplicate request for a volume already being mounted, and a
+  request beyond the small global concurrency bound, are rejected busy and
+  queue no work, instead of stacking unbounded udisks/`MFT`/rescan jobs.
+  The `blkid` probes in the mount paths (`list_ntfs_partitions`) run on the
+  blocking pool rather than directly on the few async D-Bus workers, where a
+  slow device previously wedged every method, including unauthenticated
+  `GetStatus`.
+
+- **Toggling NTFS support can no longer stack full indexing passes**
+  (marketplace finding, 2026-12-04). `set_config("ntfs")` spawned a startup
+  thread per call, each enumerating every partition and running an unbounded
+  MFT enumeration per volume; concurrent toggles now share a single pass
+  (guarded by an atomic that a panic also resets) and later toggles are
+  no-ops.
+
+- **The installer verifies and installs the same bytes** (marketplace finding,
+  2026-12-04, TOCTOU). `install.sh` hashed the binaries in the invoking user's
+  directory and then installed them as root, leaving a window in which a
+  user-level process could swap the bytes between the check and the copy. The
+  binaries are now staged into a root-owned `0700` directory and the staged
+  copies — the exact bytes that were hashed — are what gets installed.
+
+- **The plugin no longer raises the pkexec prompt on its own** (marketplace
+  finding, 2026-12-04, hardening). `Service.qml` used to run the bootstrap on
+  every shell start until the daemon was installed, so any user-level malware
+  could simply wait for the routine prompt and swap what the plugin executes
+  as root. The setup now runs only from explicit user actions: a new
+  "System daemon" row in the search overlay's settings panel (shown while the
+  daemon is unavailable) or the `setup` IPC.
+
+- **The raw MFT reader refuses images that are mostly unparseable**
+  (marketplace finding, 2026-12-04, hardening). A drive carrying a remembered
+  NTFS UUID is mounted and its MFT parsed unattended, so a crafted image can
+  reach the parser without a prompt. Enumeration now tracks the
+  fixup/parse-failure rate and aborts with an error past a majority (all-zero
+  never-used records are excluded, so sparse real volumes are unaffected),
+  and a deterministic mutation-fuzz test drives `open` + `enumerate` with
+  hundreds of corrupted images to assert the parser never panics.
+
+- **`restart-all.sh --sudo` states that it executes the local build as root**
+  (marketplace finding, 2026-12-04, accepted for the developer workflow). The
+  script prints a warning before the escalated exec; the repo tree is
+  developer-writable and a `--sudo` run deliberately executes its own build,
+  so digest verification is not applicable there.
+
+## [0.2.9] — 2026-12-04
 
 ### Fixed
 

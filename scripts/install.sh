@@ -75,11 +75,15 @@ die() {
 share_stage=""
 doc_stage=""
 plugin_new=""
+# Root-owned copies of the binaries, hashed here and installed from here so the
+# bytes that are verified are exactly the bytes that are installed.
+staged_bindir=""
 
 cleanup_staging() {
   if [[ -n "$share_stage" ]]; then rm -rf "$share_stage" || true; fi
   if [[ -n "$doc_stage" ]]; then rm -rf "$doc_stage" || true; fi
   if [[ -n "$plugin_new" ]]; then rm -rf "$plugin_new" || true; fi
+  if [[ -n "$staged_bindir" ]]; then rm -rf "$staged_bindir" || true; fi
 }
 trap cleanup_staging EXIT
 
@@ -127,21 +131,31 @@ version="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
 # Verify the binaries against the digests pinned in the reviewed source before
 # installing or executing them as root. This is the enforcement point: it holds
 # no matter how the binaries reached $bindir (the plugin's fetch, a release
-# archive, or a --bindir override), and it re-checks the exact bytes the
-# installer reads, closing the gap between the fetch-time check and the install.
-# A local build (scripts/build.sh) is not the pinned release binary, so it must
-# be installed with --no-verify.
+# archive, or a --bindir override). A local build (scripts/build.sh) is not the
+# pinned release binary, so it must be installed with --no-verify.
+#
+# The check is done on copies staged into a root-owned, 0700 directory, and the
+# staged copies are what gets installed. Hashing the files in $bindir in place
+# and then installing them would leave a TOCTOU window (marketplace finding,
+# 2026-12-04): $bindir is owned by the invoking user, who could swap the bytes
+# between the verification and the privileged `install`. Staging first means
+# the bytes that are hashed are exactly the bytes that are installed.
 if [[ "$no_verify" == 0 ]]; then
   checksums="$here/scripts/daemon-checksums.txt"
   [[ -f "$checksums" ]] ||
     die "missing $checksums; refusing to install unverified binaries (use --no-verify for a local build)"
+  staged_bindir="$(mktemp -d "${TMPDIR:-/tmp}/omavrything-verify.XXXXXX")"
+  for bin in omavrythingd omavry; do
+    cp "$bindir/$bin" "$staged_bindir/$bin" ||
+      die "cannot stage $bindir/$bin for verification"
+  done
   arch="$(uname -m)"
   for bin in omavrythingd omavry; do
     key="omavrything-${version}-${arch}/bin/${bin}"
     expected="$(awk -v f="$key" '$2 == f { print $1; exit }' "$checksums")"
     [[ -n "$expected" ]] ||
       die "no pinned digest for $key in $checksums; refusing to install unverified binaries (use --no-verify for a local build)"
-    actual="$(sha256sum "$bindir/$bin" | awk '{print $1}')"
+    actual="$(sha256sum "$staged_bindir/$bin" | awk '{print $1}')"
     [[ "$actual" == "$expected" ]] ||
       die "checksum mismatch for $bindir/$bin (expected $expected, got $actual); refusing to install unverified binaries"
   done
@@ -228,8 +242,10 @@ reload_dbus() {
 # 1. Install the system files.
 log "installing system files"
 
-install -Dm755 "$bindir/omavrythingd" /usr/bin/omavrythingd
-install -Dm755 "$bindir/omavry" /usr/bin/omavry
+# The staged copies (not $bindir) are what gets installed when verification
+# ran: see the staging comment above (marketplace finding, 2026-12-04).
+install -Dm755 "${staged_bindir:-$bindir}/omavrythingd" /usr/bin/omavrythingd
+install -Dm755 "${staged_bindir:-$bindir}/omavry" /usr/bin/omavry
 
 install -Dm644 "$here/data/systemd/omavrythingd.service" \
   /usr/lib/systemd/system/omavrythingd.service
