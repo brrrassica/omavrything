@@ -66,13 +66,26 @@ pub fn monitor() -> io::Result<Receiver<UdevEvent>> {
         // event is discarded as oversized (ENOBUFS-class) rather than parsed
         // from a truncated message.
         let mut buf = vec![0u8; 8192];
+        // The sender address: `nl_pid == 0` identifies the kernel. Anything
+        // else is another process on this host that managed to join the
+        // uevent multicast group; its datagrams must be ignored, or a forged
+        // `DEVNAME` could wake the hotplug pass (marketplace finding class,
+        // 2026-12-04; the same check libudev makes).
+        let mut src: libc::sockaddr_nl;
         loop {
+            // Reset per datagram: `recvfrom` writes only `srclen` bytes, so a
+            // short address must not inherit the previous sender's portid.
+            src = unsafe { std::mem::zeroed() };
+            let mut srclen: libc::socklen_t =
+                std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t;
             let n = unsafe {
-                libc::recv(
+                libc::recvfrom(
                     fd.as_raw_fd(),
                     buf.as_mut_ptr() as *mut libc::c_void,
                     buf.len(),
                     libc::MSG_TRUNC,
+                    &mut src as *mut libc::sockaddr_nl as *mut libc::sockaddr,
+                    &mut srclen,
                 )
             };
             if n < 0 {
@@ -91,6 +104,10 @@ pub fn monitor() -> io::Result<Receiver<UdevEvent>> {
                 eprintln!("udev: uevent receiver failed: {err}; monitor stopping");
                 break;
             }
+            // Drop messages from a non-kernel sender before parsing them.
+            if !is_kernel_uevent(src.nl_pid) {
+                continue;
+            }
             if n as usize > buf.len() {
                 // Truncated batch: the tail is missing, so parsing it could
                 // yield a garbled event. Drop it; the polling fallback
@@ -106,6 +123,13 @@ pub fn monitor() -> io::Result<Receiver<UdevEvent>> {
         }
     });
     Ok(rx)
+}
+
+/// Whether a datagram's netlink source is the kernel (`nl_pid == 0`). Every
+/// other portid is a userspace process on this host, whose uevents must be
+/// ignored (marketplace finding class, 2026-12-04).
+fn is_kernel_uevent(nl_pid: u32) -> bool {
+    nl_pid == 0
 }
 
 /// Parse a NUL-separated uevent message.
@@ -189,5 +213,15 @@ mod tests {
     #[test]
     fn ignores_events_without_an_action() {
         assert!(parse_event("SUBSYSTEM=block\0DEVNAME=/dev/sda1\0").is_none());
+    }
+
+    #[test]
+    fn only_kernel_origin_uevents_are_accepted() {
+        // nl_pid 0 is the kernel; anything else is another process on this
+        // host whose datagrams must be dropped (marketplace finding class,
+        // 2026-12-04).
+        assert!(is_kernel_uevent(0));
+        assert!(!is_kernel_uevent(1));
+        assert!(!is_kernel_uevent(u32::MAX));
     }
 }

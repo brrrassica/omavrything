@@ -8,6 +8,18 @@ Notable changes to `omavrything`. The format follows
 
 ### Fixed
 
+- **The udev monitor ignores uevents that do not come from the kernel**
+  (same class as the marketplace verification findings, 2026-12-04). The
+  netlink receiver read datagrams without checking the sender, so another
+  local process that joined the uevent multicast group could feed the daemon
+  a forged `ACTION=add`/`DEVNAME` event and wake the NTFS hotplug pass
+  (unbounded enumeration work that would otherwise stay quiescent, defeating
+  its backoff). Datagrams whose netlink port id is not 0 (the kernel) are now
+  dropped before parsing — the same origin check libudev makes. A forged
+  event never steered a mount directly (the pass re-enumerates volumes from
+  `blkid`), so the impact was bounded nuisance work, but the trigger input
+  must still be authentic.
+
 - **The daemon's socket is found by identity, not by a predictable path**
   (same class as the marketplace verification findings, 2026-12-04). The
   daemon removed whatever sat at the socket path and created the singleton
