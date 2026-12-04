@@ -15,8 +15,15 @@ pub struct SocketClient {
 impl SocketClient {
     /// Connect to the daemon at `path`.
     pub fn connect(path: &Path) -> std::io::Result<Self> {
+        let world_writable = is_world_writable_parent(path);
         check_endpoint(path)?;
         let stream = UnixStream::connect(path)?;
+        // The pre-connect node check races a node swap in a world-writable
+        // directory: the identity that matters is the *connected* peer's, read
+        // after `connect` returns (marketplace finding class, 2026-12-04).
+        if world_writable {
+            verify_peer_identity(&stream, path)?;
+        }
         // Bound blocking reads so a wedged daemon cannot hang the caller
         // forever (same class as the daemon's per-connection deadlines).
         let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
@@ -79,6 +86,15 @@ fn user_socket_path() -> PathBuf {
     }
 }
 
+/// Whether `path`'s parent directory is world-writable (the risky case for a
+/// squatted socket path).
+fn is_world_writable_parent(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.parent()
+        .and_then(|parent| std::fs::metadata(parent).ok())
+        .is_some_and(|m| m.permissions().mode() & 0o002 != 0)
+}
+
 /// Verify the socket node is not an impostor's before connecting.
 ///
 /// The socket path is predictable, and the daemon is found *by path*: whatever
@@ -91,22 +107,77 @@ fn user_socket_path() -> PathBuf {
 /// owned by someone else is refused: this user's own daemon (or a root-run
 /// one) passes, an impostor does not.
 fn check_endpoint(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let world_writable_parent = path
-        .parent()
-        .and_then(|parent| std::fs::metadata(parent).ok())
-        .is_some_and(|m| m.permissions().mode() & 0o002 != 0);
-    if !world_writable_parent {
+    use std::os::unix::fs::MetadataExt;
+    if !is_world_writable_parent(path) {
         return Ok(());
     }
     let node = std::fs::symlink_metadata(path)?;
     let euid = unsafe { libc::geteuid() };
-    if node.uid() == euid || node.uid() == 0 {
+    if peer_uid_ok(node.uid(), euid) {
         Ok(())
     } else {
         Err(std::io::Error::other(format!(
             "refusing to connect to {}: the socket directory is world-writable \
              and the socket is owned by another user (an impostor daemon?)",
+            path.display()
+        )))
+    }
+}
+
+/// Whether a socket peer (or node owner) may be trusted: this user's own
+/// daemon, or a root-run one. Split out so the boundary can be tested.
+fn peer_uid_ok(peer_uid: u32, euid: u32) -> bool {
+    peer_uid == euid || peer_uid == 0
+}
+
+/// Verify the *connected* peer's identity with `SO_PEERCRED`.
+///
+/// The pre-connect ownership check races a swap: in a world-writable directory
+/// a squatter can replace the node between the stat and the `connect`, so the
+/// stat passes on the old node while the connect lands on the impostor's. The
+/// kernel records the peer's credentials on the connected socket itself, which
+/// cannot be forged by swapping the filesystem node afterwards. A peer that is
+/// neither this user nor root is refused (marketplace finding class,
+/// 2026-12-04); a failure to read the credentials fails closed.
+fn verify_peer_identity(stream: &UnixStream, path: &Path) -> std::io::Result<()> {
+    let euid = unsafe { libc::geteuid() };
+    verify_peer_uid_is(stream, &|uid| peer_uid_ok(uid, euid), path)
+}
+
+/// The credential read and refusal decision, split from
+/// [`verify_peer_identity`] so the boundary can be tested against a live peer
+/// without a second local account.
+fn verify_peer_uid_is(
+    stream: &UnixStream,
+    allowed: &dyn Fn(u32) -> bool,
+    path: &Path,
+) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len: libc::socklen_t = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut cred as *mut libc::ucred as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        // No credentials available: refuse rather than trust the path check.
+        return Err(std::io::Error::other(format!(
+            "refusing to connect to {}: the socket directory is world-writable \
+             and the peer's credentials could not be verified",
+            path.display()
+        )));
+    }
+    if allowed(cred.uid) {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "refusing to connect to {}: the socket directory is world-writable \
+             and the connected peer runs as another user (an impostor daemon?)",
             path.display()
         )))
     }
@@ -155,6 +226,47 @@ mod tests {
         assert_eq!(response.total, 1);
         assert_eq!(response.results[0].name, "report.txt");
         server.join().unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_peer_of_another_uid_is_refused_and_this_user_or_root_is_accepted() {
+        // Marketplace finding class (2026-12-04): in a world-writable
+        // directory the pre-connect ownership check races a node swap, so the
+        // trusted identity is the connected peer's uid, not the node's. This
+        // user's own daemon and a root daemon pass; anyone else is refused.
+        let euid = unsafe { libc::geteuid() };
+        assert!(peer_uid_ok(euid, euid));
+        assert!(peer_uid_ok(0, euid));
+        assert!(!peer_uid_ok(euid + 1, euid), "a foreign uid is an impostor");
+    }
+
+    #[test]
+    fn a_connected_peer_from_a_world_writable_directory_is_verified() {
+        // End-to-end over a real socket in a world-writable directory: the
+        // connect succeeds and the connected peer (this test's own uid) must
+        // pass the post-connect identity check; a check that expects a
+        // different uid must be refused even though the filesystem check
+        // passed on the same node.
+        let dir = std::env::temp_dir().join(format!("omavrything-peer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let accepted = std::thread::spawn(move || listener.accept().is_ok());
+
+        let stream = UnixStream::connect(&path).unwrap();
+        verify_peer_identity(&stream, &path).expect("our own daemon's peer is trusted");
+        assert!(accepted.join().unwrap());
+
+        let euid = unsafe { libc::geteuid() };
+        let err =
+            verify_peer_uid_is(&stream, &|uid| uid == euid.wrapping_add(1), &path).unwrap_err();
+        assert!(
+            err.to_string().contains("another user"),
+            "a peer with an unexpected uid must be refused: {err}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

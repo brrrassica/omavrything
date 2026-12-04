@@ -8,6 +8,17 @@ Notable changes to `omavrything`. The format follows
 
 ### Fixed
 
+- **The client verifies the connected peer's identity, not just the socket
+  node's owner** (same class as the marketplace verification findings,
+  2026-12-04). In a world-writable directory the pre-connect ownership check
+  raced a node swap: the stat could pass on one node while the `connect`
+  landed on an impostor's replacement. When the parent directory is
+  world-writable, the client now also reads the peer's credentials with
+  `SO_PEERCRED` from the connected socket — an identity the kernel records at
+  connect time and a filesystem swap cannot change — and refuses a peer that
+  is neither the invoking user nor root; a credential read failure is refused
+  as well.
+
 - **A second daemon invocation can no longer unlink the running daemon's
   socket** (marketplace verification finding, 2026-12-04). The startup path
   removed a stale socket node *before* acquiring the singleton lock, so a
