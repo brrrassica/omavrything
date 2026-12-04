@@ -19,10 +19,8 @@ mod udisks;
 mod volumes;
 
 use std::collections::HashSet;
-use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -210,12 +208,12 @@ fn main() {
     // path is predictable (it is how the shell plugin and the CLI find the
     // daemon), so nothing at a user-writable location may be trusted blindly:
     // refuse to serve from a world-writable directory, and only remove a stale
-    // node that is genuinely this daemon's leftover socket (marketplace
-    // finding, 2026-12-04). Removing unconditionally would let a --socket path
-    // assembled from user input (e.g. $XDG_RUNTIME_DIR) delete an arbitrary
-    // foreign node, and binding at a squatted path in a sticky world-writable
-    // directory would either fail opaquely or, for a root daemon, evict an
-    // impostor the client cannot distinguish from this daemon.
+    // node after the singleton lock is held and it is genuinely this daemon's
+    // leftover socket (marketplace finding, 2026-12-04). Removing unconditionally
+    // would let a --socket path assembled from user input (e.g. $XDG_RUNTIME_DIR)
+    // delete an arbitrary foreign node, and binding at a squatted path in a
+    // sticky world-writable directory would either fail opaquely or, for a root
+    // daemon, evict an impostor the client cannot distinguish from this daemon.
     secure_socket_location(&args.socket);
     // Refuse to start a second daemon on the same socket.
     let _singleton = match acquire_singleton(&args.socket) {
@@ -230,7 +228,10 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let _ = std::fs::remove_file(&args.socket);
+    // The lock is held now: a stale node is this daemon's leftover, and a
+    // second invocation that lost the lock never got here, so it cannot have
+    // unlinked the running daemon's socket.
+    remove_stale_socket(&args.socket);
     let listener = match UnixListener::bind(&args.socket) {
         Ok(listener) => listener,
         Err(err) => {
@@ -615,15 +616,36 @@ fn run_remembered_volumes(
 /// * A world-writable parent directory lets another user squat the path (a
 ///   fake daemon clients cannot tell from the real one) or plant a node this
 ///   daemon would then remove or open. Refuse, and say how to fix it.
-/// * An existing node is only removed when it is a socket owned by this
-///   daemon's user or by root — this daemon's stale leftover, never a foreign
-///   node an attacker planted or a --socket path assembled from user input.
+///
+/// The stale node itself is removed only *after* the singleton lock is held
+/// (in [`run`]): removing here, before the lock, would let a second daemon
+/// invocation unlink the running daemon's live socket and then exit on lock
+/// contention, leaving the running daemon unreachable for new clients
+/// (marketplace finding, 2026-12-04). The removal is also ownership-checked
+/// then: only a stale socket owned by this daemon's user or by root is
+/// removed, never a foreign node an attacker planted or a `--socket` path
+/// assembled from user input.
 fn secure_socket_location(socket: &Path) {
     if let Some(parent) = socket.parent() {
         if let Err(err) = std::fs::create_dir_all(parent) {
             warn!(path = %parent.display(), error = %err, "failed to create socket directory");
         }
     }
+    if let Err(reason) = check_socket_location(socket) {
+        error!(socket = %socket.display(), "{reason}");
+        std::process::exit(1);
+    }
+}
+
+/// Under the singleton lock, remove a stale socket node from a previous run.
+///
+/// The node is re-checked here rather than removed unconditionally: only a
+/// socket owned by this daemon's user or by root — this daemon's leftover —
+/// is ever unlinked, never a node an attacker planted or a `--socket` path
+/// assembled from user input. Holding the lock while removing it also means a
+/// second daemon invocation cannot unlink the running daemon's live socket
+/// and then exit on lock contention (marketplace finding, 2026-12-04).
+fn remove_stale_socket(socket: &Path) {
     if let Err(reason) = check_socket_location(socket) {
         error!(socket = %socket.display(), "{reason}");
         std::process::exit(1);
@@ -657,8 +679,7 @@ fn check_socket_location(socket: &Path) -> Result<(), String> {
             if !meta.file_type().is_socket() {
                 return Err("refusing to remove the existing node: it is not a socket".into());
             }
-            // SAFETY: `geteuid` has no preconditions.
-            let euid = unsafe { libc::geteuid() };
+            let euid = omavrything_core::sys::current_uid();
             if meta.uid() != euid && meta.uid() != 0 {
                 return Err("refusing to remove a socket owned by another user".into());
             }
@@ -673,26 +694,19 @@ fn check_socket_location(socket: &Path) -> Result<(), String> {
 /// `omavrything`.
 fn prepare_socket(path: &Path) -> io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))?;
-    // SAFETY: `geteuid` has no preconditions.
-    if unsafe { libc::geteuid() } == 0 {
+    if omavrything_core::sys::current_uid() == 0 {
         // Prefer the `omavrything` group. When it does not exist (a dev setup),
         // hand the socket to the user who invoked `sudo` so their session can
         // connect; otherwise the socket would be root-only and the shell plugin
         // could not search.
         let (uid, gid) = match peer::group_gid(SOCKET_GROUP) {
-            Some(gid) => (!0 as libc::uid_t, gid),
+            Some(gid) => (u32::MAX, gid),
             None => match sudo_invoker() {
                 Some(owner) => owner,
                 None => return Ok(()),
             },
         };
-        let c = CString::new(path.as_os_str().as_bytes())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "socket path has NUL"))?;
-        // SAFETY: `c` is a valid NUL-terminated path.
-        let rc = unsafe { libc::chown(c.as_ptr(), uid, gid) };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
-        }
+        std::os::unix::fs::chown(path, Some(uid), Some(gid))?;
     }
     Ok(())
 }
@@ -730,7 +744,7 @@ fn acquire_singleton(socket: &Path) -> io::Result<File> {
                     lock_path.display()
                 )));
             }
-            let euid = unsafe { libc::geteuid() };
+            let euid = omavrything_core::sys::current_uid();
             if meta.uid() != euid && meta.uid() != 0 {
                 return Err(io::Error::other(format!(
                     "{} is owned by another user; refusing to use it as the daemon lock",
@@ -1277,16 +1291,20 @@ fn install_shutdown_handler(
     snapshot: Option<PathBuf>,
     socket: PathBuf,
 ) {
-    let mut fds = [0i32; 2];
-    // SAFETY: `fds` is a valid 2-element array for `pipe`.
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        error!(
-            error = %io::Error::last_os_error(),
-            "failed to create shutdown pipe"
-        );
-        return;
-    }
-    SHUTDOWN_PIPE.store(fds[1], Ordering::Relaxed);
+    // A safe connected socket pair (std has no safe `pipe(2)` here): the
+    // reader end is owned by the shutdown thread, the writer fd is stored for
+    // the async-signal-safe handler. The writer is leaked deliberately so the
+    // fd stays valid for the daemon's lifetime; dropping it would close the
+    // connection out from under the handler.
+    let (mut reader, writer) = match std::os::unix::net::UnixStream::pair() {
+        Ok(ends) => ends,
+        Err(err) => {
+            error!(error = %err, "failed to create shutdown pipe");
+            return;
+        }
+    };
+    SHUTDOWN_PIPE.store(writer.as_raw_fd(), Ordering::Relaxed);
+    std::mem::forget(writer);
     let handler: extern "C" fn(libc::c_int) = handle_shutdown_signal;
     // SAFETY: `handle_shutdown_signal` is a valid signal handler.
     unsafe {
@@ -1294,21 +1312,15 @@ fn install_shutdown_handler(
         libc::signal(libc::SIGINT, handler as libc::sighandler_t);
     }
 
-    let read_fd = fds[0];
     spawn_thread("omavry-shutdown", CONTROL_STACK, move || {
         let mut byte = [0u8; 1];
+        use std::io::Read;
         loop {
-            // SAFETY: `read_fd` is a valid pipe read end and `byte` is 1 byte.
-            let n = unsafe { libc::read(read_fd, byte.as_mut_ptr() as *mut libc::c_void, 1) };
-            if n == 1 {
-                break;
-            }
-            if n < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return;
+            match reader.read(&mut byte) {
+                Ok(1) => break,
+                Ok(_) => break,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return,
             }
         }
         info!("shutdown signal received");
@@ -1526,11 +1538,8 @@ fn log_memory(index: &Index, phase: &str) {
 /// stays at the peak long after the buffers are dropped. This is a best-effort
 /// hint and a no-op on non-glibc targets.
 fn trim_heap() {
-    #[cfg(target_env = "gnu")]
-    // SAFETY: `malloc_trim` has no preconditions.
-    unsafe {
-        libc::malloc_trim(0);
-    }
+    // Best-effort hint; a no-op on non-glibc targets.
+    let _ = omavrything_core::sys::malloc_trim();
 }
 
 /// Constrain the glibc allocator so freed scan buffers are returned to the OS.
@@ -1540,17 +1549,15 @@ fn trim_heap() {
 /// on rayon worker threads) can stay resident. Forcing a single arena makes
 /// [`trim_heap`] effective. A no-op on non-glibc targets.
 fn tune_allocator() {
-    #[cfg(target_env = "gnu")]
-    // SAFETY: `mallopt` has no preconditions; the options are valid.
-    unsafe {
-        libc::mallopt(libc::M_ARENA_MAX, 1);
-        // Make large transient buffers (the scan's walk buffer, the candidate
-        // build's staging maps, the encoded snapshot) use mmap, so they are
-        // returned to the OS on free without waiting for a trim (rc6 RSS spike).
-        libc::mallopt(libc::M_MMAP_THRESHOLD, 64 * 1024);
-        // Trim the heap top more eagerly when a large block is freed.
-        libc::mallopt(libc::M_TRIM_THRESHOLD, 64 * 1024);
-    }
+    use omavrything_core::sys::mallopt;
+    // One arena instead of one per thread, so a trim reaches everything.
+    let _ = mallopt(libc::M_ARENA_MAX, 1);
+    // Make large transient buffers (the scan's walk buffer, the candidate
+    // build's staging maps, the encoded snapshot) use mmap, so they are
+    // returned to the OS on free without waiting for a trim (rc6 RSS spike).
+    let _ = mallopt(libc::M_MMAP_THRESHOLD, 64 * 1024);
+    // Trim the heap top more eagerly when a large block is freed.
+    let _ = mallopt(libc::M_TRIM_THRESHOLD, 64 * 1024);
 }
 
 /// Stack size for the daemon's long-lived control threads. The default 8 MiB is
@@ -1931,8 +1938,7 @@ fn load_state_config(path: &Option<PathBuf>) -> Result<FileConfig, String> {
 /// The default socket path: `/run/omavrything` for the root system service,
 /// the per-user runtime directory otherwise.
 fn default_socket_path() -> PathBuf {
-    // SAFETY: `geteuid` has no preconditions.
-    if unsafe { libc::geteuid() } == 0 {
+    if omavrything_core::sys::current_uid() == 0 {
         PathBuf::from("/run/omavrything/omavrything.sock")
     } else {
         match std::env::var_os("XDG_RUNTIME_DIR") {
@@ -1945,8 +1951,7 @@ fn default_socket_path() -> PathBuf {
 /// The default snapshot path: `/var/lib` for the root system service, the XDG
 /// state directory for a user-run daemon.
 fn default_snapshot_path() -> PathBuf {
-    // SAFETY: `geteuid` has no preconditions.
-    if unsafe { libc::geteuid() } == 0 {
+    if omavrything_core::sys::current_uid() == 0 {
         PathBuf::from("/var/lib/omavrything/index.snapshot")
     } else {
         let base = std::env::var_os("XDG_STATE_HOME")
@@ -1960,8 +1965,7 @@ fn default_snapshot_path() -> PathBuf {
 /// The default state config path: `/var/lib` for the root system service, the
 /// XDG state directory for a user-run daemon.
 fn default_state_config_path() -> PathBuf {
-    // SAFETY: `geteuid` has no preconditions.
-    if unsafe { libc::geteuid() } == 0 {
+    if omavrything_core::sys::current_uid() == 0 {
         PathBuf::from("/var/lib/omavrything/config.toml")
     } else {
         let base = std::env::var_os("XDG_STATE_HOME")
@@ -2039,6 +2043,53 @@ mod tests {
         drop(first);
         // Once released, the lock can be re-acquired.
         assert!(acquire_singleton(&sock).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_second_invocation_cannot_unlink_the_running_daemons_socket() {
+        // Marketplace finding (2026-12-04): removing the socket node before
+        // the singleton lock let a second daemon invocation unlink the live
+        // socket of a running daemon and then exit on lock contention,
+        // leaving the running daemon unreachable. The new order checks the
+        // location, fails to acquire the lock, and must leave the running
+        // daemon's socket in place; only under the lock does
+        // `remove_stale_socket` remove it.
+        let dir =
+            std::env::temp_dir().join(format!("omavrything-sockorder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("omavrything.sock");
+
+        // The "running" daemon: socket node present, singleton lock held.
+        let running_listener = UnixListener::bind(&sock).unwrap();
+        let running_lock = acquire_singleton(&sock).unwrap();
+        let _ = &running_lock;
+
+        // The second invocation's startup path, before any removal: the
+        // location is acceptable and the lock is contended, but the socket
+        // node must survive both.
+        secure_socket_location(&sock);
+        assert!(acquire_singleton(&sock).is_err());
+        assert!(
+            std::fs::symlink_metadata(&sock)
+                .map(|m| {
+                    use std::os::unix::fs::FileTypeExt;
+                    m.file_type().is_socket()
+                })
+                .unwrap_or(false),
+            "the running daemon's socket must not be unlinked before the lock"
+        );
+
+        // The running daemon exits and drops its lock; the stale socket is
+        // now removed under the new invocation's lock, then rebound.
+        drop(running_lock);
+        drop(running_listener);
+        let new_lock = acquire_singleton(&sock).unwrap();
+        remove_stale_socket(&sock);
+        assert!(UnixListener::bind(&sock).is_ok());
+        drop(new_lock);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

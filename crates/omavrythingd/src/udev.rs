@@ -46,6 +46,8 @@ pub fn monitor() -> io::Result<Receiver<UdevEvent>> {
     }
     // SAFETY: `fd` is a fresh, owned socket descriptor.
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    // `nl_pad` is private in libc, so the struct can only be built zeroed;
+    // this is a POD with an all-zero valid value, hence `mem::zeroed`.
     let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
     addr.nl_family = libc::AF_NETLINK as u16;
     addr.nl_groups = UDEV_MONITOR_GROUP;
@@ -75,6 +77,8 @@ pub fn monitor() -> io::Result<Receiver<UdevEvent>> {
         loop {
             // Reset per datagram: `recvfrom` writes only `srclen` bytes, so a
             // short address must not inherit the previous sender's portid.
+            // `nl_pad` is private in libc, so zeroing is the only way to
+            // build this POD; all-zero is its valid state.
             src = unsafe { std::mem::zeroed() };
             let mut srclen: libc::socklen_t =
                 std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t;

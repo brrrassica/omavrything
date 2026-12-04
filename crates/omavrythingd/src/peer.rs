@@ -19,7 +19,11 @@ pub struct PeerCred {
 
 /// Read the peer credentials of a connected Unix socket.
 pub fn peer_cred(stream: &UnixStream) -> Option<PeerCred> {
-    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     // SAFETY: `cred` is a valid `ucred` and `len` its size.
     let rc = unsafe {
@@ -151,8 +155,7 @@ pub fn uid_in_group(uid: libc::uid_t, gid: libc::gid_t) -> bool {
 /// of the `omavrything` group. When the group does not exist, the socket's file
 /// permissions are the only gate.
 pub fn peer_allowed(cred: &PeerCred, group: Option<libc::gid_t>) -> bool {
-    // SAFETY: `geteuid` has no preconditions.
-    if cred.uid == 0 || cred.uid == unsafe { libc::geteuid() } {
+    if cred.uid == 0 || cred.uid == omavrything_core::sys::current_uid() {
         return true;
     }
     match group {
@@ -213,11 +216,10 @@ mod tests {
         };
         assert!(peer_allowed(&root, Some(12345)));
 
-        // SAFETY: `geteuid`/`getegid` have no preconditions.
         let me = PeerCred {
             pid: std::process::id() as libc::pid_t,
-            uid: unsafe { libc::geteuid() },
-            gid: unsafe { libc::getegid() },
+            uid: omavrything_core::sys::current_uid(),
+            gid: omavrything_core::sys::current_gid(),
         };
         assert!(peer_allowed(&me, Some(12345)));
     }

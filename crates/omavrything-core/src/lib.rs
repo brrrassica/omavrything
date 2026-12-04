@@ -12,6 +12,7 @@ pub mod protocol;
 pub mod query;
 pub mod scan;
 pub mod snapshot;
+pub mod sys;
 pub mod watch;
 
 /// The crate version, sourced from `Cargo.toml`.

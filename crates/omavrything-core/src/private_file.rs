@@ -82,10 +82,10 @@ mod tests {
         // world-writable, so this pins the mode to the `open` call rather than to
         // whatever the process umask happens to be. The umask is process-wide, so
         // restore it immediately; the window is a single syscall wide.
-        let previous = unsafe { libc::umask(0) };
+        let previous = crate::sys::set_umask(0);
         let file = open_private(&path, 0o600).unwrap();
         let observed = file.metadata().unwrap().permissions().mode() & 0o777;
-        unsafe { libc::umask(previous) };
+        crate::sys::set_umask(previous);
 
         assert_eq!(observed, 0o600, "the file must be owner-only as created");
         assert_eq!(mode_of(&path), 0o600);

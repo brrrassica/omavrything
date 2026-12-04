@@ -8,6 +8,28 @@ Notable changes to `omavrything`. The format follows
 
 ### Fixed
 
+- **The client verifies the connected peer's identity, not just the socket
+  node's owner** (same class as the marketplace verification findings,
+  2026-12-04). In a world-writable directory the pre-connect ownership check
+  raced a node swap: the stat could pass on one node while the `connect`
+  landed on an impostor's replacement. When the parent directory is
+  world-writable, the client now also reads the peer's credentials with
+  `SO_PEERCRED` from the connected socket — an identity the kernel records at
+  connect time and a filesystem swap cannot change — and refuses a peer that
+  is neither the invoking user nor root; a credential read failure is refused
+  as well.
+
+- **A second daemon invocation can no longer unlink the running daemon's
+  socket** (marketplace verification finding, 2026-12-04). The startup path
+  removed a stale socket node *before* acquiring the singleton lock, so a
+  second `omavrythingd --socket …` invocation could unlink the live socket of
+  a running daemon, then exit on lock contention — leaving the running daemon
+  listening on a node no client can reach. The location check still runs
+  first, but the stale node is now removed only *under* the singleton lock
+  (`remove_stale_socket`, still ownership-checked: only a socket owned by the
+  daemon's user or root is ever unlinked), and a regression test holds the
+  lock with a live socket and asserts a losing invocation leaves it in place.
+
 - **The udev monitor ignores uevents that do not come from the kernel**
   (same class as the marketplace verification findings, 2026-12-04). The
   netlink receiver read datagrams without checking the sender, so another

@@ -12,8 +12,12 @@ use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
+
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+
+#[cfg(test)]
+use crate::sys;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -922,7 +926,7 @@ mod tests {
     fn unreadable_directories_are_counted_and_sampled() {
         // A mode-000 directory cannot be read by an unprivileged user; as root
         // every directory is readable, so the check cannot be exercised.
-        if unsafe { libc::geteuid() } == 0 {
+        if sys::current_uid() == 0 {
             println!("skip - unreadable-directory test (running as root)");
             return;
         }
