@@ -4,7 +4,7 @@ Notable changes to `omavrything`. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.11] — 2026-12-04
 
 ### Fixed
 
@@ -53,8 +53,6 @@ Notable changes to `omavrything`. The format follows
   and create the temp through `private_file::open_private` — final mode
   from the moment it exists (owner-only for new files), never a leftover
   inode, never through a planted symlink.
-
-### Fixed
 
 - **The privileged installer no longer reads any input from the user-writable
   checkout after authorization** (marketplace verification finding, 2026-12-04,
