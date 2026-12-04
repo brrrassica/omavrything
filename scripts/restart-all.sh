@@ -120,12 +120,26 @@ fi
 
 # Remove a stale socket/lock left behind by a root-owned daemon: the lock file is
 # opened for writing, so a root-owned one blocks a user-run daemon.
-sock="${XDG_RUNTIME_DIR:-/tmp}/omavrything.sock"
+# The socket path must be inside the invoking user's runtime directory. The
+# path is predictable, and a socket in a world-writable /tmp can be squatted by
+# another local user (the client cannot tell an impostor daemon from the real
+# one), so the daemon itself refuses to bind there — requiring XDG_RUNTIME_DIR
+# here fails before that, with the same guidance (marketplace finding,
+# 2026-12-04).
+if [[ -z "${XDG_RUNTIME_DIR:-}" ]]; then
+  die "XDG_RUNTIME_DIR is not set; the daemon socket must live in a private runtime directory, not /tmp (marketplace finding, 2026-12-04)"
+fi
+sock="$XDG_RUNTIME_DIR/omavrything.sock"
+# Remove a stale socket/lock left behind by a root-owned daemon: the lock file
+# is opened for writing, so a root-owned one blocks a user-run daemon. The
+# invoking user owns the runtime directory (0700), which grants unlink on
+# everything inside it, so no privilege escalation is needed here -- and a
+# user-controlled path must never reach a root rm (marketplace finding,
+# 2026-12-04).
 for f in "$sock" "$sock.lock"; do
   if [[ -e "$f" && ! -w "$f" ]]; then
-    log "removing root-owned $f (sudo)"
-    ensure_sudo
-    sudo rm -f "$f" || die "could not remove $f"
+    log "removing root-owned $f"
+    rm -f "$f" || die "could not remove $f; remove it manually"
   fi
 done
 

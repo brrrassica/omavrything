@@ -472,6 +472,7 @@ dependencies = [
 name = "omavrything-client"
 version = "0.2.10"
 dependencies = [
+ "libc",
  "omavrything-core",
  "serde_json",
  "tokio",

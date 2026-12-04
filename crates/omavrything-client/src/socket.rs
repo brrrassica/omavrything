@@ -15,6 +15,7 @@ pub struct SocketClient {
 impl SocketClient {
     /// Connect to the daemon at `path`.
     pub fn connect(path: &Path) -> std::io::Result<Self> {
+        check_endpoint(path)?;
         let stream = UnixStream::connect(path)?;
         // Bound blocking reads so a wedged daemon cannot hang the caller
         // forever (same class as the daemon's per-connection deadlines).
@@ -75,6 +76,39 @@ fn user_socket_path() -> PathBuf {
     match std::env::var_os("XDG_RUNTIME_DIR") {
         Some(dir) => PathBuf::from(dir).join("omavrything.sock"),
         None => PathBuf::from("/tmp/omavrything.sock"),
+    }
+}
+
+/// Verify the socket node is not an impostor's before connecting.
+///
+/// The socket path is predictable, and the daemon is found *by path*: whatever
+/// node sits there when the client connects is who gets the query text and
+/// whose answers are shown (marketplace finding, 2026-12-04). In a directory
+/// only the daemon's user can write (the 0750 `/run/omavrything`, the 0700
+/// `XDG_RUNTIME_DIR`) the path's owner is fixed by the directory, so nothing
+/// needs checking. In a world-writable directory (the `/tmp` fallback when
+/// `XDG_RUNTIME_DIR` is unset) any local user can squat the path, so a node
+/// owned by someone else is refused: this user's own daemon (or a root-run
+/// one) passes, an impostor does not.
+fn check_endpoint(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let world_writable_parent = path
+        .parent()
+        .and_then(|parent| std::fs::metadata(parent).ok())
+        .is_some_and(|m| m.permissions().mode() & 0o002 != 0);
+    if !world_writable_parent {
+        return Ok(());
+    }
+    let node = std::fs::symlink_metadata(path)?;
+    let euid = unsafe { libc::geteuid() };
+    if node.uid() == euid || node.uid() == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "refusing to connect to {}: the socket directory is world-writable \
+             and the socket is owned by another user (an impostor daemon?)",
+            path.display()
+        )))
     }
 }
 
