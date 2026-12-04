@@ -487,16 +487,32 @@ fn run_startup(
     }
 }
 
+/// The filesystem UUID a remembered-volume entry authorizes, if any.
+///
+/// Only the stable `uuid=<uuid>` form identifies a volume: a legacy bare
+/// `/dev/...` path (or any unrecognized prefix) yields `None`, because a
+/// different UUID-less drive can reuse the same device name and a path alone
+/// cannot tell them apart (marketplace finding, 2026-12-04).
+fn remembered_volume_uuid(entry: &str) -> Option<&str> {
+    match entry.split_once('=') {
+        Some(("uuid", uuid)) => Some(uuid),
+        _ => None,
+    }
+}
+
 /// Mount and index the non-NTFS volumes remembered in the state config.
 ///
 /// Entries are resolved against a live block probe before anything is mounted
 /// (marketplace finding, 2026-12-04): a `uuid=<uuid>` entry matches the volume
-/// carrying that filesystem UUID, which is stable across reconnects. A legacy
-/// bare `/dev/...` entry was only ever recorded for a volume whose filesystem
-/// had **no** UUID, so it is honored only while the device at that path is
-/// currently detected *and still has no UUID* — a different drive that took
-/// over the device name is skipped (and so is the migration). A remembered
-/// entry that matches nothing is skipped instead of being mounted.
+/// carrying that filesystem UUID, which is stable across reconnects. A
+/// remembered entry that matches nothing is skipped instead of being mounted.
+///
+/// A legacy bare `/dev/...` path entry authorizes nothing at all: a different
+/// UUID-less drive can reuse the same device name and a path alone cannot tell
+/// them apart (marketplace finding, 2026-12-04). Legacy entries are dropped,
+/// and the daemon no longer records path-only entries; a volume whose
+/// filesystem has no UUID can still be mounted explicitly from the settings
+/// UI, it is just not remembered across reconnects.
 fn run_remembered_volumes(
     index: Arc<IndexManager>,
     config: Arc<SharedConfig>,
@@ -512,37 +528,33 @@ fn run_remembered_volumes(
     );
     let detected = volumes::list_block_volumes();
     for entry in entries {
-        let (by_uuid, key) = match entry.split_once('=') {
-            Some(("uuid", uuid)) => (true, uuid),
-            // A legacy bare device path (or an unknown prefix): matched
-            // against the device path and migrated after a successful mount.
-            _ => (false, entry.as_str()),
-        };
-        let Some(volume) = detected.iter().find(|v| {
-            if by_uuid {
-                v.uuid.as_deref() == Some(key)
-            } else {
-                v.device.to_string_lossy() == key
+        let uuid = match remembered_volume_uuid(&entry) {
+            Some(uuid) => uuid,
+            // A legacy bare device path (or an unknown prefix): never mount
+            // on the strength of a path, and drop the entry so it stops
+            // warning on every start.
+            _ => {
+                warn!(
+                    entry = %entry,
+                    "volumes: dropping the legacy device-path entry; device paths do not identify a volume"
+                );
+                if let Err(e) = config.forget_volume(&entry, None) {
+                    warn!(
+                        entry = %entry,
+                        error = %e,
+                        "volumes: could not drop the legacy device-path entry"
+                    );
+                }
+                continue;
             }
-        }) else {
+        };
+        let Some(volume) = detected.iter().find(|v| v.uuid.as_deref() == Some(uuid)) else {
             warn!(
                 entry = %entry,
                 "volumes: remembered volume is not currently detected; skipping"
             );
             continue;
         };
-        // A legacy path entry was recorded only because the original volume's
-        // filesystem had no UUID. A device that now reports a UUID is a
-        // different volume that took over the device name: never mount it on
-        // the strength of a remembered path (marketplace finding, 2026-12-04).
-        if !by_uuid && volume.uuid.is_some() {
-            warn!(
-                entry = %entry,
-                uuid = %volume.uuid.as_deref().unwrap_or_default(),
-                "volumes: remembered device path now belongs to a different volume; skipping"
-            );
-            continue;
-        }
         // NTFS is handled by the NTFS startup pass (its policy remembers UUIDs).
         if volume.is_ntfs() {
             continue;
@@ -559,20 +571,6 @@ fn run_remembered_volumes(
                 continue;
             }
         };
-        // A legacy device-path entry has proven itself against the live
-        // probe: migrate it to the stable UUID form so the next start no
-        // longer trusts the path.
-        if !by_uuid {
-            if let Err(e) =
-                config.remember_volume(&device.to_string_lossy(), volume.uuid.as_deref())
-            {
-                warn!(
-                    device = %device.display(),
-                    error = %e,
-                    "volumes: could not migrate the remembered device path to its uuid"
-                );
-            }
-        }
         if index
             .roots()
             .iter()
@@ -1910,6 +1908,18 @@ fn print_help() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_legacy_device_path_entry_never_yields_a_uuid() {
+        // Marketplace finding (2026-12-04): a remembered entry authorizes a
+        // mount only through the stable filesystem UUID. A device path —
+        // legacy state or an unknown prefix — must not resolve to anything,
+        // or a different UUID-less drive reusing the name would inherit the
+        // saved authorization.
+        assert_eq!(remembered_volume_uuid("uuid=AAAA-BBBB"), Some("AAAA-BBBB"));
+        assert_eq!(remembered_volume_uuid("/dev/sdb1"), None);
+        assert_eq!(remembered_volume_uuid("weird=form"), None);
+    }
 
     #[test]
     fn singleton_lock_is_exclusive() {

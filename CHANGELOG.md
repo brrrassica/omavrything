@@ -6,6 +6,39 @@ Notable changes to `omavrything`. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **The privileged installer no longer reads any input from the user-writable
+  checkout after authorization** (marketplace verification finding, 2026-12-04,
+  medium). `pkexec` authorized one moment in time, but `install.sh` went on
+  reading the pin file, systemd unit, D-Bus and polkit policy, and plugin files
+  individually as root, so a user-level process could change the bytes between
+  two privileged reads. Every privileged input is now copied once into a
+  root-owned snapshot immediately after escalation, and the binary
+  verification and all system installs use only that snapshot. The pins the
+  running install was verified against are additionally recorded root-side at
+  `/usr/lib/omavrything/daemon-checksums.txt` (root-owned, read-only), and
+  every future upgrade refuses to run when a previously recorded released
+  digest was rewritten or removed in the checkout's pin file (the file is
+  merged append-only; a deliberate re-pin removes the recorded file first).
+
+- **A legacy path-only remembered volume no longer auto-mounts** (marketplace
+  verification finding, 2026-12-04, medium). Device paths are volatile: a
+  different UUID-less drive that reuses the remembered name would inherit the
+  saved mount-and-index authorization. Remembered entries now authorize
+  exclusively through the filesystem UUID; legacy `/dev/...` entries are
+  dropped at startup with a warning, and the daemon no longer records a
+  volume whose filesystem exposes no UUID (it can still be mounted explicitly
+  from the settings UI, it is just not remembered across reconnects).
+
+- **`GetConfig` and `ListRoots` are restricted to the search group**
+  (marketplace verification finding, 2026-12-04, medium). Every local account
+  could read the indexed roots, exclusion patterns, snapshot path, and
+  remembered volume identifiers over the system bus. Both methods now apply
+  the same gate as the `GetStatus` path-sample redaction (root, the daemon's
+  uid, or a search-group member) and fail closed for everyone else, and the
+  shipped D-Bus policy only allows the `omavrything` group to call them.
+
 ## [0.2.9] — 2026-12-04
 
 ### Fixed

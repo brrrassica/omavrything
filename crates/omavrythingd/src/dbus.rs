@@ -163,7 +163,7 @@ impl Manager {
         // the system-bus policy lets every local user call GetStatus. Reveal it
         // only to callers that may use the search socket (root, the daemon's own
         // uid, or a member of the socket group); everyone else gets the count.
-        let paths = if may_read_scan_error_paths(&header, connection).await {
+        let paths = if may_read_private_state(&header, connection).await {
             scan_error_paths.join(";")
         } else {
             String::new()
@@ -199,8 +199,22 @@ impl Manager {
     }
 
     /// The current configuration.
-    async fn get_config(&self) -> HashMap<String, String> {
-        self.config.as_map()
+    ///
+    /// The map names the indexed roots, the exclusion patterns, the snapshot
+    /// path, and the remembered volumes (marketplace finding, 2026-12-04), so
+    /// it is gated like the `GetStatus` path sample: root, the daemon's own
+    /// uid, or a member of the search group.
+    async fn get_config(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] connection: &zbus::Connection,
+    ) -> zbus::fdo::Result<HashMap<String, String>> {
+        if !may_read_private_state(&header, connection).await {
+            return Err(zbus::fdo::Error::AccessDenied(
+                "the configuration is restricted to the search group".into(),
+            ));
+        }
+        Ok(self.config.as_map())
     }
 
     /// Set a configuration value.
@@ -274,12 +288,26 @@ impl Manager {
     }
 
     /// The indexed roots.
-    async fn list_roots(&self) -> Vec<String> {
-        self.index
+    ///
+    /// Root paths are exactly what `GetConfig` publishes under `roots`, and
+    /// they disclose where the index looks for private data, so this is gated
+    /// by the same check (marketplace finding, 2026-12-04).
+    async fn list_roots(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] connection: &zbus::Connection,
+    ) -> zbus::fdo::Result<Vec<String>> {
+        if !may_read_private_state(&header, connection).await {
+            return Err(zbus::fdo::Error::AccessDenied(
+                "the indexed roots are restricted to the search group".into(),
+            ));
+        }
+        Ok(self
+            .index
             .roots()
             .iter()
             .map(|r| r.path.to_string_lossy().into_owned())
-            .collect()
+            .collect())
     }
 
     /// Every detected block volume with its indexing status.
@@ -418,12 +446,22 @@ impl Manager {
             let _ = self.events.send(IndexEvent::Changed { entries });
             // Remember the stable UUID, not the volatile device path, so a
             // reconnect cannot authorize a different drive under the same
-            // name (marketplace finding, 2026-12-04).
-            if let Err(e) = self
-                .config
-                .remember_volume(&device.to_string_lossy(), partition_uuid.as_deref())
-            {
-                warn!(device = %device.display(), error = %e, "failed to persist remembered volume");
+            // name (marketplace finding, 2026-12-04). An NTFS partition with
+            // no readable UUID is not remembered, for the same reason as in
+            // the generic branch below.
+            match partition_uuid.as_deref() {
+                Some(uuid) => {
+                    if let Err(e) = self
+                        .config
+                        .remember_volume(&device.to_string_lossy(), Some(uuid))
+                    {
+                        warn!(device = %device.display(), error = %e, "failed to persist remembered volume");
+                    }
+                }
+                None => info!(
+                    device = %device.display(),
+                    "volume has no filesystem uuid; it will not be remembered across reconnects"
+                ),
             }
             return Ok(mount_point.display().to_string());
         }
@@ -450,17 +488,27 @@ impl Manager {
         )
         .await?;
         // Remember the stable filesystem UUID, not the volatile device path
-        // (marketplace finding, 2026-12-04). A missing UUID falls back to the
-        // legacy device form, resolved against a fresh probe at startup.
+        // (marketplace finding, 2026-12-04). A volume whose filesystem has no
+        // UUID has no stable identifier and is not remembered: a path-only
+        // entry would auto-mount whatever UUID-less drive next reuses the
+        // device name (marketplace finding, 2026-12-04).
         let probe = device.clone();
         let uuid = tokio::task::spawn_blocking(move || volumes::uuid_for_device(&probe))
             .await
             .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
-        if let Err(e) = self
-            .config
-            .remember_volume(&device.to_string_lossy(), uuid.as_deref())
-        {
-            warn!(device = %device.display(), error = %e, "failed to persist remembered volume");
+        match uuid.as_deref() {
+            Some(uuid) => {
+                if let Err(e) = self
+                    .config
+                    .remember_volume(&device.to_string_lossy(), Some(uuid))
+                {
+                    warn!(device = %device.display(), error = %e, "failed to persist remembered volume");
+                }
+            }
+            None => info!(
+                device = %device.display(),
+                "volume has no filesystem uuid; it will not be remembered across reconnects"
+            ),
         }
         Ok(mount_point.display().to_string())
     }
@@ -669,13 +717,16 @@ async fn run_rescan(
     Ok(added)
 }
 
-/// Whether the D-Bus caller may see the sampled failed-scan paths.
+/// Whether the D-Bus caller may read private state.
 ///
-/// `GetStatus` is reachable by every local user on the system bus, but the path
-/// sample can name directories inside indexed private subtrees. Apply the same
-/// gate as the search socket: root, the daemon's own uid, or a member of the
-/// socket group. If the group does not exist, fail closed for other users.
-async fn may_read_scan_error_paths(
+/// Some methods are reachable by every local user on the system bus, but
+/// reveal private details: the `GetStatus` path sample can name directories
+/// inside indexed private subtrees, and `GetConfig`/`ListRoots` publish the
+/// indexed roots, exclusion patterns, snapshot path, and remembered volumes
+/// (marketplace finding, 2026-12-04). Apply the same gate as the search
+/// socket: root, the daemon's own uid, or a member of the socket group. If
+/// the group does not exist, fail closed for other users.
+async fn may_read_private_state(
     header: &zbus::message::Header<'_>,
     connection: &zbus::Connection,
 ) -> bool {
@@ -687,14 +738,14 @@ async fn may_read_scan_error_paths(
         // SAFETY: `geteuid` has no preconditions.
         let daemon_uid = unsafe { libc::geteuid() };
         let group = peer::group_gid(crate::SOCKET_GROUP);
-        may_read_scan_error_paths_for(uid, daemon_uid, group)
+        may_read_private_state_for(uid, daemon_uid, group)
     })
     .await
     .unwrap_or(false)
 }
 
-/// The redaction decision, split out so the security boundary can be tested.
-fn may_read_scan_error_paths_for(uid: u32, daemon_uid: u32, group: Option<libc::gid_t>) -> bool {
+/// The disclosure decision, split out so the security boundary can be tested.
+fn may_read_private_state_for(uid: u32, daemon_uid: u32, group: Option<libc::gid_t>) -> bool {
     uid == 0 || uid == daemon_uid || group.is_some_and(|gid| peer::uid_in_group(uid, gid))
 }
 
@@ -802,18 +853,20 @@ mod tests {
     use tokio::sync::mpsc::unbounded_channel;
 
     #[test]
-    fn scan_error_paths_are_redacted_for_unprivileged_callers() {
+    fn private_state_is_withheld_from_unprivileged_callers() {
+        // The gate shared by the GetStatus path sample, GetConfig, and
+        // ListRoots (marketplace finding, 2026-12-04).
         // SAFETY: `geteuid` has no preconditions.
         let daemon_uid = unsafe { libc::geteuid() };
-        assert!(may_read_scan_error_paths_for(0, daemon_uid, None));
-        assert!(may_read_scan_error_paths_for(daemon_uid, daemon_uid, None));
+        assert!(may_read_private_state_for(0, daemon_uid, None));
+        assert!(may_read_private_state_for(daemon_uid, daemon_uid, None));
         // No group (or no membership) means an unrelated uid sees nothing.
         let outsider = if daemon_uid == 424_242 {
             424_243
         } else {
             424_242
         };
-        assert!(!may_read_scan_error_paths_for(outsider, daemon_uid, None));
+        assert!(!may_read_private_state_for(outsider, daemon_uid, None));
     }
 
     #[tokio::test]

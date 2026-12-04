@@ -133,8 +133,12 @@ fi
 #
 # Only an explicitly requested local build skips the pinned-digest check
 # (--no-verify); a fetched build is verified by the installer against the
-# digests pinned in the reviewed source. The normal setup path therefore never
-# installs binaries it did not verify (marketplace finding, 2026-12-04).
+# digests pinned in the reviewed source. The installer snapshots every input,
+# including the pin file, into a root-owned directory immediately after the
+# pkexec authorization, so the user-writable checkout cannot race or substitute
+# the bytes the privileged install reads afterwards. The normal setup path
+# therefore never installs binaries it did not verify (marketplace finding,
+# 2026-12-04).
 install_args=(--from-plugin --bindir "$bindir")
 if [[ "$local_build" == 1 ]]; then
   install_args+=(--no-verify)
