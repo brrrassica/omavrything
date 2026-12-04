@@ -681,7 +681,6 @@ fn check_socket_location(socket: &Path) -> Result<(), String> {
             if !meta.file_type().is_socket() {
                 return Err("refusing to remove the existing node: it is not a socket".into());
             }
-            // SAFETY: `geteuid` has no preconditions.
             let euid = omavrything_core::sys::current_uid();
             if meta.uid() != euid && meta.uid() != 0 {
                 return Err("refusing to remove a socket owned by another user".into());
@@ -697,7 +696,6 @@ fn check_socket_location(socket: &Path) -> Result<(), String> {
 /// `omavrything`.
 fn prepare_socket(path: &Path) -> io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))?;
-    // SAFETY: `geteuid` has no preconditions.
     if omavrything_core::sys::current_uid() == 0 {
         // Prefer the `omavrything` group. When it does not exist (a dev setup),
         // hand the socket to the user who invoked `sudo` so their session can
@@ -1550,11 +1548,8 @@ fn log_memory(index: &Index, phase: &str) {
 /// stays at the peak long after the buffers are dropped. This is a best-effort
 /// hint and a no-op on non-glibc targets.
 fn trim_heap() {
-    #[cfg(target_env = "gnu")]
-    // SAFETY: `malloc_trim` has no preconditions.
-    unsafe {
-        libc::malloc_trim(0);
-    }
+    // Best-effort hint; a no-op on non-glibc targets.
+    let _ = omavrything_core::sys::malloc_trim();
 }
 
 /// Constrain the glibc allocator so freed scan buffers are returned to the OS.
@@ -1564,17 +1559,15 @@ fn trim_heap() {
 /// on rayon worker threads) can stay resident. Forcing a single arena makes
 /// [`trim_heap`] effective. A no-op on non-glibc targets.
 fn tune_allocator() {
-    #[cfg(target_env = "gnu")]
-    // SAFETY: `mallopt` has no preconditions; the options are valid.
-    unsafe {
-        libc::mallopt(libc::M_ARENA_MAX, 1);
-        // Make large transient buffers (the scan's walk buffer, the candidate
-        // build's staging maps, the encoded snapshot) use mmap, so they are
-        // returned to the OS on free without waiting for a trim (rc6 RSS spike).
-        libc::mallopt(libc::M_MMAP_THRESHOLD, 64 * 1024);
-        // Trim the heap top more eagerly when a large block is freed.
-        libc::mallopt(libc::M_TRIM_THRESHOLD, 64 * 1024);
-    }
+    use omavrything_core::sys::mallopt;
+    // One arena instead of one per thread, so a trim reaches everything.
+    let _ = mallopt(libc::M_ARENA_MAX, 1);
+    // Make large transient buffers (the scan's walk buffer, the candidate
+    // build's staging maps, the encoded snapshot) use mmap, so they are
+    // returned to the OS on free without waiting for a trim (rc6 RSS spike).
+    let _ = mallopt(libc::M_MMAP_THRESHOLD, 64 * 1024);
+    // Trim the heap top more eagerly when a large block is freed.
+    let _ = mallopt(libc::M_TRIM_THRESHOLD, 64 * 1024);
 }
 
 /// Stack size for the daemon's long-lived control threads. The default 8 MiB is
@@ -1955,7 +1948,6 @@ fn load_state_config(path: &Option<PathBuf>) -> Result<FileConfig, String> {
 /// The default socket path: `/run/omavrything` for the root system service,
 /// the per-user runtime directory otherwise.
 fn default_socket_path() -> PathBuf {
-    // SAFETY: `geteuid` has no preconditions.
     if omavrything_core::sys::current_uid() == 0 {
         PathBuf::from("/run/omavrything/omavrything.sock")
     } else {
@@ -1969,7 +1961,6 @@ fn default_socket_path() -> PathBuf {
 /// The default snapshot path: `/var/lib` for the root system service, the XDG
 /// state directory for a user-run daemon.
 fn default_snapshot_path() -> PathBuf {
-    // SAFETY: `geteuid` has no preconditions.
     if omavrything_core::sys::current_uid() == 0 {
         PathBuf::from("/var/lib/omavrything/index.snapshot")
     } else {
@@ -1984,7 +1975,6 @@ fn default_snapshot_path() -> PathBuf {
 /// The default state config path: `/var/lib` for the root system service, the
 /// XDG state directory for a user-run daemon.
 fn default_state_config_path() -> PathBuf {
-    // SAFETY: `geteuid` has no preconditions.
     if omavrything_core::sys::current_uid() == 0 {
         PathBuf::from("/var/lib/omavrything/config.toml")
     } else {

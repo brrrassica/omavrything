@@ -735,7 +735,6 @@ async fn may_read_private_state(
         return false;
     };
     tokio::task::spawn_blocking(move || {
-        // SAFETY: `geteuid` has no preconditions.
         let daemon_uid = omavrything_core::sys::current_uid();
         let group = peer::group_gid(crate::SOCKET_GROUP);
         may_read_private_state_for(uid, daemon_uid, group)
@@ -856,7 +855,6 @@ mod tests {
     fn private_state_is_withheld_from_unprivileged_callers() {
         // The gate shared by the GetStatus path sample, GetConfig, and
         // ListRoots (marketplace finding, 2026-12-04).
-        // SAFETY: `geteuid` has no preconditions.
         let daemon_uid = omavrything_core::sys::current_uid();
         assert!(may_read_private_state_for(0, daemon_uid, None));
         assert!(may_read_private_state_for(daemon_uid, daemon_uid, None));

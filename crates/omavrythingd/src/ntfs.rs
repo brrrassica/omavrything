@@ -1233,7 +1233,6 @@ impl NtfsPolicy {
 /// The default policy path: `/var/lib` for the root system service, the XDG
 /// state directory otherwise.
 pub fn default_policy_path() -> PathBuf {
-    // SAFETY: `geteuid` has no preconditions.
     if omavrything_core::sys::current_uid() == 0 {
         PathBuf::from("/var/lib/omavrything/ntfs.state")
     } else {
@@ -1594,9 +1593,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("mounts.state");
 
-        let previous = unsafe { libc::umask(0) };
+        let previous = omavrything_core::sys::set_umask(0);
         MountOwnership::save_snapshot_to(&path, "/mp/a\t1\n").unwrap();
-        unsafe { libc::umask(previous) };
+        omavrything_core::sys::set_umask(previous);
 
         use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
