@@ -210,12 +210,12 @@ fn main() {
     // path is predictable (it is how the shell plugin and the CLI find the
     // daemon), so nothing at a user-writable location may be trusted blindly:
     // refuse to serve from a world-writable directory, and only remove a stale
-    // node that is genuinely this daemon's leftover socket (marketplace
-    // finding, 2026-12-04). Removing unconditionally would let a --socket path
-    // assembled from user input (e.g. $XDG_RUNTIME_DIR) delete an arbitrary
-    // foreign node, and binding at a squatted path in a sticky world-writable
-    // directory would either fail opaquely or, for a root daemon, evict an
-    // impostor the client cannot distinguish from this daemon.
+    // node after the singleton lock is held and it is genuinely this daemon's
+    // leftover socket (marketplace finding, 2026-12-04). Removing unconditionally
+    // would let a --socket path assembled from user input (e.g. $XDG_RUNTIME_DIR)
+    // delete an arbitrary foreign node, and binding at a squatted path in a
+    // sticky world-writable directory would either fail opaquely or, for a root
+    // daemon, evict an impostor the client cannot distinguish from this daemon.
     secure_socket_location(&args.socket);
     // Refuse to start a second daemon on the same socket.
     let _singleton = match acquire_singleton(&args.socket) {
@@ -230,7 +230,10 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let _ = std::fs::remove_file(&args.socket);
+    // The lock is held now: a stale node is this daemon's leftover, and a
+    // second invocation that lost the lock never got here, so it cannot have
+    // unlinked the running daemon's socket.
+    remove_stale_socket(&args.socket);
     let listener = match UnixListener::bind(&args.socket) {
         Ok(listener) => listener,
         Err(err) => {
@@ -615,15 +618,36 @@ fn run_remembered_volumes(
 /// * A world-writable parent directory lets another user squat the path (a
 ///   fake daemon clients cannot tell from the real one) or plant a node this
 ///   daemon would then remove or open. Refuse, and say how to fix it.
-/// * An existing node is only removed when it is a socket owned by this
-///   daemon's user or by root — this daemon's stale leftover, never a foreign
-///   node an attacker planted or a --socket path assembled from user input.
+///
+/// The stale node itself is removed only *after* the singleton lock is held
+/// (in [`run`]): removing here, before the lock, would let a second daemon
+/// invocation unlink the running daemon's live socket and then exit on lock
+/// contention, leaving the running daemon unreachable for new clients
+/// (marketplace finding, 2026-12-04). The removal is also ownership-checked
+/// then: only a stale socket owned by this daemon's user or by root is
+/// removed, never a foreign node an attacker planted or a `--socket` path
+/// assembled from user input.
 fn secure_socket_location(socket: &Path) {
     if let Some(parent) = socket.parent() {
         if let Err(err) = std::fs::create_dir_all(parent) {
             warn!(path = %parent.display(), error = %err, "failed to create socket directory");
         }
     }
+    if let Err(reason) = check_socket_location(socket) {
+        error!(socket = %socket.display(), "{reason}");
+        std::process::exit(1);
+    }
+}
+
+/// Under the singleton lock, remove a stale socket node from a previous run.
+///
+/// The node is re-checked here rather than removed unconditionally: only a
+/// socket owned by this daemon's user or by root — this daemon's leftover —
+/// is ever unlinked, never a node an attacker planted or a `--socket` path
+/// assembled from user input. Holding the lock while removing it also means a
+/// second daemon invocation cannot unlink the running daemon's live socket
+/// and then exit on lock contention (marketplace finding, 2026-12-04).
+fn remove_stale_socket(socket: &Path) {
     if let Err(reason) = check_socket_location(socket) {
         error!(socket = %socket.display(), "{reason}");
         std::process::exit(1);
@@ -2039,6 +2063,53 @@ mod tests {
         drop(first);
         // Once released, the lock can be re-acquired.
         assert!(acquire_singleton(&sock).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_second_invocation_cannot_unlink_the_running_daemons_socket() {
+        // Marketplace finding (2026-12-04): removing the socket node before
+        // the singleton lock let a second daemon invocation unlink the live
+        // socket of a running daemon and then exit on lock contention,
+        // leaving the running daemon unreachable. The new order checks the
+        // location, fails to acquire the lock, and must leave the running
+        // daemon's socket in place; only under the lock does
+        // `remove_stale_socket` remove it.
+        let dir =
+            std::env::temp_dir().join(format!("omavrything-sockorder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("omavrything.sock");
+
+        // The "running" daemon: socket node present, singleton lock held.
+        let running_listener = UnixListener::bind(&sock).unwrap();
+        let running_lock = acquire_singleton(&sock).unwrap();
+        let _ = &running_lock;
+
+        // The second invocation's startup path, before any removal: the
+        // location is acceptable and the lock is contended, but the socket
+        // node must survive both.
+        secure_socket_location(&sock);
+        assert!(acquire_singleton(&sock).is_err());
+        assert!(
+            std::fs::symlink_metadata(&sock)
+                .map(|m| {
+                    use std::os::unix::fs::FileTypeExt;
+                    m.file_type().is_socket()
+                })
+                .unwrap_or(false),
+            "the running daemon's socket must not be unlinked before the lock"
+        );
+
+        // The running daemon exits and drops its lock; the stale socket is
+        // now removed under the new invocation's lock, then rebound.
+        drop(running_lock);
+        drop(running_listener);
+        let new_lock = acquire_singleton(&sock).unwrap();
+        remove_stale_socket(&sock);
+        assert!(UnixListener::bind(&sock).is_ok());
+        drop(new_lock);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
