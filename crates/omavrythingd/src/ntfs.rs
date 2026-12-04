@@ -1234,7 +1234,7 @@ impl NtfsPolicy {
 /// state directory otherwise.
 pub fn default_policy_path() -> PathBuf {
     // SAFETY: `geteuid` has no preconditions.
-    if unsafe { libc::geteuid() } == 0 {
+    if omavrything_core::sys::current_uid() == 0 {
         PathBuf::from("/var/lib/omavrything/ntfs.state")
     } else {
         let base = std::env::var_os("XDG_STATE_HOME")

@@ -682,7 +682,7 @@ fn check_socket_location(socket: &Path) -> Result<(), String> {
                 return Err("refusing to remove the existing node: it is not a socket".into());
             }
             // SAFETY: `geteuid` has no preconditions.
-            let euid = unsafe { libc::geteuid() };
+            let euid = omavrything_core::sys::current_uid();
             if meta.uid() != euid && meta.uid() != 0 {
                 return Err("refusing to remove a socket owned by another user".into());
             }
@@ -698,7 +698,7 @@ fn check_socket_location(socket: &Path) -> Result<(), String> {
 fn prepare_socket(path: &Path) -> io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))?;
     // SAFETY: `geteuid` has no preconditions.
-    if unsafe { libc::geteuid() } == 0 {
+    if omavrything_core::sys::current_uid() == 0 {
         // Prefer the `omavrything` group. When it does not exist (a dev setup),
         // hand the socket to the user who invoked `sudo` so their session can
         // connect; otherwise the socket would be root-only and the shell plugin
@@ -754,7 +754,7 @@ fn acquire_singleton(socket: &Path) -> io::Result<File> {
                     lock_path.display()
                 )));
             }
-            let euid = unsafe { libc::geteuid() };
+            let euid = omavrything_core::sys::current_uid();
             if meta.uid() != euid && meta.uid() != 0 {
                 return Err(io::Error::other(format!(
                     "{} is owned by another user; refusing to use it as the daemon lock",
@@ -1956,7 +1956,7 @@ fn load_state_config(path: &Option<PathBuf>) -> Result<FileConfig, String> {
 /// the per-user runtime directory otherwise.
 fn default_socket_path() -> PathBuf {
     // SAFETY: `geteuid` has no preconditions.
-    if unsafe { libc::geteuid() } == 0 {
+    if omavrything_core::sys::current_uid() == 0 {
         PathBuf::from("/run/omavrything/omavrything.sock")
     } else {
         match std::env::var_os("XDG_RUNTIME_DIR") {
@@ -1970,7 +1970,7 @@ fn default_socket_path() -> PathBuf {
 /// state directory for a user-run daemon.
 fn default_snapshot_path() -> PathBuf {
     // SAFETY: `geteuid` has no preconditions.
-    if unsafe { libc::geteuid() } == 0 {
+    if omavrything_core::sys::current_uid() == 0 {
         PathBuf::from("/var/lib/omavrything/index.snapshot")
     } else {
         let base = std::env::var_os("XDG_STATE_HOME")
@@ -1985,7 +1985,7 @@ fn default_snapshot_path() -> PathBuf {
 /// XDG state directory for a user-run daemon.
 fn default_state_config_path() -> PathBuf {
     // SAFETY: `geteuid` has no preconditions.
-    if unsafe { libc::geteuid() } == 0 {
+    if omavrything_core::sys::current_uid() == 0 {
         PathBuf::from("/var/lib/omavrything/config.toml")
     } else {
         let base = std::env::var_os("XDG_STATE_HOME")

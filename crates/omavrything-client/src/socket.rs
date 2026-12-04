@@ -112,7 +112,7 @@ fn check_endpoint(path: &Path) -> std::io::Result<()> {
         return Ok(());
     }
     let node = std::fs::symlink_metadata(path)?;
-    let euid = unsafe { libc::geteuid() };
+    let euid = omavrything_core::sys::current_uid();
     if peer_uid_ok(node.uid(), euid) {
         Ok(())
     } else {
@@ -140,7 +140,7 @@ fn peer_uid_ok(peer_uid: u32, euid: u32) -> bool {
 /// neither this user nor root is refused (marketplace finding class,
 /// 2026-12-04); a failure to read the credentials fails closed.
 fn verify_peer_identity(stream: &UnixStream, path: &Path) -> std::io::Result<()> {
-    let euid = unsafe { libc::geteuid() };
+    let euid = omavrything_core::sys::current_uid();
     verify_peer_uid_is(stream, &|uid| peer_uid_ok(uid, euid), path)
 }
 
@@ -153,7 +153,11 @@ fn verify_peer_uid_is(
     path: &Path,
 ) -> std::io::Result<()> {
     use std::os::unix::io::AsRawFd;
-    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
     let mut len: libc::socklen_t = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     let rc = unsafe {
         libc::getsockopt(
@@ -236,7 +240,7 @@ mod tests {
         // directory the pre-connect ownership check races a node swap, so the
         // trusted identity is the connected peer's uid, not the node's. This
         // user's own daemon and a root daemon pass; anyone else is refused.
-        let euid = unsafe { libc::geteuid() };
+        let euid = omavrything_core::sys::current_uid();
         assert!(peer_uid_ok(euid, euid));
         assert!(peer_uid_ok(0, euid));
         assert!(!peer_uid_ok(euid + 1, euid), "a foreign uid is an impostor");
@@ -260,7 +264,7 @@ mod tests {
         verify_peer_identity(&stream, &path).expect("our own daemon's peer is trusted");
         assert!(accepted.join().unwrap());
 
-        let euid = unsafe { libc::geteuid() };
+        let euid = omavrything_core::sys::current_uid();
         let err =
             verify_peer_uid_is(&stream, &|uid| uid == euid.wrapping_add(1), &path).unwrap_err();
         assert!(
