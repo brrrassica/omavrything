@@ -8,6 +8,42 @@ Notable changes to `omavrything`. The format follows
 
 ### Fixed
 
+- **The daemon's socket is found by identity, not by a predictable path**
+  (same class as the marketplace verification findings, 2026-12-04). The
+  daemon removed whatever sat at the socket path and created the singleton
+  lock with `File::create`, both at a predictable location with a `/tmp`
+  fallback: a planted symlink at `<socket>.lock` was followed by
+  `File::create` — for a root daemon, truncating an arbitrary
+  attacker-chosen file — and a squatted socket either failed opaquely or was
+  evicted by root, after which no client could tell an impostor daemon from
+  the real one. The daemon now refuses to bind a socket whose parent
+  directory is world-writable, removes an existing node only when it is a
+  socket owned by the daemon's user or root, and creates/opens the lock
+  without following symlinks and only for a regular file of its own uid or
+  root's. The CLI/library client refuses to connect to a socket in a
+  world-writable directory unless the node is owned by the invoking user
+  (or root), so an impostor at the `/tmp` fallback can no longer receive
+  query text or serve fake results; the QML overlay drops its `/tmp` socket
+  fallback entirely (the same rule its query mirror already used), and
+  `restart-all.sh` requires `XDG_RUNTIME_DIR` and no longer runs a root
+  `rm` on a user-controlled path — the invoking user owns their runtime
+  directory, which already grants unlink.
+
+- **Concurrent NTFS state-file saves can no longer collide on a shared temp
+  file, and the files are created owner-only** (same class as issue 145 and
+  the marketplace verification findings, 2026-12-04). `MountOwnership` and
+  `NtfsPolicy` wrote their temp files with a plain, fixed
+  `<file>.state.tmp` name and `0666 & ~umask`: two concurrent saves could
+  truncate each other's temp file between the write and the rename,
+  publishing a torn body, and the temp carried a group/world-readable mode
+  for an interval another local process could open it in. Both writers now
+  serialize through their own write lock, use a per-saver unique temp name,
+  and create the temp through `private_file::open_private` — final mode
+  from the moment it exists (owner-only for new files), never a leftover
+  inode, never through a planted symlink.
+
+### Fixed
+
 - **The privileged installer no longer reads any input from the user-writable
   checkout after authorization** (marketplace verification finding, 2026-12-04,
   medium). `pkexec` authorized one moment in time, but `install.sh` went on

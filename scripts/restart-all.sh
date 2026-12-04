@@ -118,8 +118,6 @@ if pgrep -x omavrythingd >/dev/null 2>&1; then
   fi
 fi
 
-# Remove a stale socket/lock left behind by a root-owned daemon: the lock file is
-# opened for writing, so a root-owned one blocks a user-run daemon.
 # The socket path must be inside the invoking user's runtime directory. The
 # path is predictable, and a socket in a world-writable /tmp can be squatted by
 # another local user (the client cannot tell an impostor daemon from the real
