@@ -899,10 +899,10 @@ fn run_watcher(
                     continue;
                 }
                 let scan = config.scan();
-                let mut changed = false;
-                for event in &batch {
-                    changed |= index.apply_event(event, &scan);
-                }
+                // Apply the batch in bounded sub-batches under one write lock
+                // each, so a sync wave cannot monopolize the lock against
+                // queued searches (issue 154).
+                let changed = index.apply_events(&batch, &scan);
                 // Reclaim the doubling slack the inserts left, so a long-running
                 // daemon does not hold 2x capacity forever (rc6 RSS spike). Only
                 // run it when the batch actually changed the index: a batch of
@@ -1239,17 +1239,20 @@ fn run_snapshot(index: Arc<IndexManager>, config: Arc<SharedConfig>, path: PathB
         }
         // Encode under SNAPSHOT_LOCK (snapshot lock before the state lock, as
         // `evict()` does), but release it before publishing. The state write
-        // lock is held only for the compact and encode, so a million-record
-        // save does not freeze socket searches (issue 117). Capture the
-        // generation with the encoded bytes: an event landing between encode
-        // and write must discard these bytes rather than overwrite a newer
-        // image (issue 133). `write_snapshot_if_current` re-acquires the lock
-        // and re-checks immediately before the write.
+        // lock is held only for the compaction and encode, so a million-record
+        // save does not freeze socket searches (issue 117). The compaction is
+        // threshold-gated like the event path (issue 153): compacting on every
+        // save rebuilt the whole arena set for a handful of tombstones, and a
+        // tombstone-bearing snapshot is normal — encode skips deleted records.
+        // Capture the generation with the encoded bytes: an event landing
+        // between encode and write must discard these bytes rather than
+        // overwrite a newer image (issue 133). `write_snapshot_if_current`
+        // re-acquires the lock and re-checks immediately before the write.
         let (bytes, generation) = {
             let _guard = SNAPSHOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let ids = index.identities();
             index.with_index_mut_generation(|idx| {
-                idx.compact();
+                idx.compact_if_needed();
                 snapshot::encode(idx, &ids)
             })
         };
@@ -1585,16 +1588,26 @@ impl Drop for SlotGuard<'_> {
 /// The scan is I/O-bound and scales only ~1.4x from one to sixteen cores (F8),
 /// so a small pool keeps the throughput while cutting the resident thread
 /// stacks. Override with `OMAVRYTHING_SCAN_THREADS`; the default is
-/// `min(cores, 4)`.
+/// `min(online CPUs, 4)`.
 fn tune_scan_pool() {
     let threads = std::env::var("OMAVRYTHING_SCAN_THREADS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&n| n > 0)
         .unwrap_or_else(|| {
-            std::thread::available_parallelism()
-                .map(|n| n.get().min(4))
-                .unwrap_or(4)
+            // `available_parallelism` respects the cgroup CPU quota, and a
+            // tight quota collapses it to 1: the packaged unit shipped
+            // `CPUQuota=50%`, which alone made every parallel candidate scan
+            // run single-threaded (~4x slower cold search; 267 ms -> 98 ms
+            // when the quota was lifted, measured). The scan is I/O-bound, so
+            // a quota should throttle aggregate CPU, not pool width — size
+            // the pool from the quota-blind online-CPU count instead
+            // (issue 152), falling back to `available_parallelism` when that
+            // is unavailable.
+            let quota_aware = std::thread::available_parallelism().map_or(4, |n| n.get());
+            omavrything_core::sys::online_cpus()
+                .unwrap_or(quota_aware)
+                .clamp(1, 4)
         });
     if !omavrything_core::tune_scan_pool(threads) {
         debug!("scan pool already built; OMAVRYTHING_SCAN_THREADS ignored");
