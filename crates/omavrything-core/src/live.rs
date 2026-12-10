@@ -137,7 +137,7 @@ pub fn apply_delta_with_subtree(
             if is_excluded(&excludes, path) {
                 return false;
             }
-            delta_created(delta, by_path, records, paths, path, config)
+            delta_created(delta, by_path, subtree, records, paths, path, config)
         }
         FsEvent::Removed(path) => delta_removed(delta, by_path, subtree, records, paths, path),
         FsEvent::Renamed { from, to } => {
@@ -145,14 +145,14 @@ pub fn apply_delta_with_subtree(
             if is_excluded(&excludes, to) {
                 changed
             } else {
-                delta_created(delta, by_path, records, paths, to, config) || changed
+                delta_created(delta, by_path, subtree, records, paths, to, config) || changed
             }
         }
         FsEvent::Modified(path) => {
             if is_excluded(&excludes, path) {
                 false
             } else {
-                delta_modified(delta, by_path, records, paths, path)
+                delta_modified(delta, by_path, subtree, records, paths, path)
             }
         }
     }
@@ -161,6 +161,7 @@ pub fn apply_delta_with_subtree(
 fn delta_created(
     delta: &mut DeltaIndex,
     by_path: &PathIndex,
+    subtree: &SubtreeIndex,
     records: &[FileRecord],
     paths: &[u8],
     path: &Path,
@@ -172,10 +173,47 @@ fn delta_created(
     let is_dir = metadata.is_dir();
     let is_symlink = metadata.file_type().is_symlink();
     let size = if is_dir { 0 } else { metadata.len() };
-    // A create over an existing base record is an update: drop the base record.
-    if let Some(idx) = by_path.get(path_bytes(path), records, paths) {
-        delta.remove(idx);
+    // A create over an existing base record is an update: drop the base
+    // record. If the base record was a directory, its descendants are stale
+    // once the path is reused (the directory was deleted while events were
+    // dropped, e.g. after a queue overflow), so tombstone the whole base
+    // subtree like `delta_removed` does.
+    let key_bytes = path_bytes(path);
+    let prefix_bytes: Vec<u8> = if key_bytes.ends_with(b"/") {
+        key_bytes.to_vec()
+    } else {
+        let mut p = Vec::with_capacity(key_bytes.len() + 1);
+        p.extend_from_slice(key_bytes);
+        p.push(b'/');
+        p
+    };
+    let exact = by_path.get(key_bytes, records, paths);
+    if let Some(idx) = exact {
+        let rec = &records[idx as usize];
+        if !rec.is_deleted() {
+            if rec.is_dir() {
+                let mut descendants: Vec<u32> = Vec::new();
+                subtree.collect_under_path(
+                    records,
+                    paths,
+                    exact,
+                    key_bytes,
+                    &prefix_bytes,
+                    &mut descendants,
+                );
+                for &i in &descendants {
+                    if !records[i as usize].is_deleted() {
+                        delta.remove(i);
+                    }
+                }
+            }
+            delta.remove(idx);
+        }
     }
+    // Pending inserts of an old subtree at this path have no base record;
+    // drop them before inserting the replacement so stale children do not
+    // survive alongside it.
+    delta.remove_subtree(path);
     delta.insert(path, is_dir, is_symlink, size, mtime_of(&metadata));
     if is_dir {
         scan_subtree_into_delta(delta, path, config);
@@ -273,6 +311,7 @@ fn delta_removed(
 fn delta_modified(
     delta: &mut DeltaIndex,
     by_path: &PathIndex,
+    subtree: &SubtreeIndex,
     records: &[FileRecord],
     paths: &[u8],
     path: &Path,
@@ -280,17 +319,48 @@ fn delta_modified(
     let Ok(metadata) = std::fs::symlink_metadata(path) else {
         return false;
     };
-    let size = if metadata.is_dir() { 0 } else { metadata.len() };
+    let is_dir = metadata.is_dir();
+    let is_symlink = metadata.file_type().is_symlink();
+    let size = if is_dir { 0 } else { metadata.len() };
+    // A modify usually keeps the entry's type, so the base record's
+    // descendants stay reachable through the replacement record. But if the
+    // base record was a directory and the path is now not a directory (the
+    // directory was deleted and the path reused by a file while events were
+    // dropped), its descendants are stale: tombstone the whole base subtree
+    // like `delta_removed` does.
     if let Some(idx) = by_path.get(path_bytes(path), records, paths) {
+        let rec = &records[idx as usize];
+        if !rec.is_deleted() && rec.is_dir() && !is_dir {
+            let key_bytes = path_bytes(path);
+            let prefix_bytes: Vec<u8> = if key_bytes.ends_with(b"/") {
+                key_bytes.to_vec()
+            } else {
+                let mut p = Vec::with_capacity(key_bytes.len() + 1);
+                p.extend_from_slice(key_bytes);
+                p.push(b'/');
+                p
+            };
+            let mut descendants: Vec<u32> = Vec::new();
+            subtree.collect_under_path(
+                records,
+                paths,
+                Some(idx),
+                key_bytes,
+                &prefix_bytes,
+                &mut descendants,
+            );
+            for &i in &descendants {
+                if !records[i as usize].is_deleted() {
+                    delta.remove(i);
+                }
+            }
+            // Pending inserts of the old subtree have no base record; drop
+            // them so the non-directory replacement stands alone.
+            delta.remove_subtree(path);
+        }
         delta.remove(idx);
     }
-    delta.insert(
-        path,
-        metadata.is_dir(),
-        metadata.file_type().is_symlink(),
-        size,
-        mtime_of(&metadata),
-    );
+    delta.insert(path, is_dir, is_symlink, size, mtime_of(&metadata));
     true
 }
 
@@ -671,6 +741,92 @@ mod tests {
         assert!(index.remove(&dir));
         assert!(index.find(&child).is_none());
         assert_eq!(index.search("child.txt", 10, 0).total, 0);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn evicted_delta_created_over_base_dir_drops_ghost_descendants() {
+        // Regression (issue #157): an indexed directory is deleted and the
+        // path reused by a file while inotify events are dropped (queue
+        // overflow). The Created event must tombstone the base directory's
+        // descendants like `delta_removed` does, or the ghost children stay
+        // searchable until the next periodic rescan.
+        let base = temp_dir("delta-created-swap");
+        let dir = base.join("swap");
+        let child = dir.join("child.txt");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&child, b"x").unwrap();
+
+        let mut index = Index::new();
+        let config = ScanConfig::with_roots(vec![base.clone()]);
+        apply(&mut index, &FsEvent::Created(base.clone()), &config);
+        assert!(index.find(&child).is_some());
+        let by_path = PathIndex::build(index.records(), index.paths());
+
+        // Delete the directory, reuse the path for a file, then replay only
+        // the create (the removal was dropped).
+        fs::remove_dir_all(&dir).unwrap();
+        fs::write(&dir, b"file").unwrap();
+
+        let mut delta = DeltaIndex::new();
+        assert!(apply_delta(
+            &mut delta,
+            &by_path,
+            index.records(),
+            index.paths(),
+            &FsEvent::Created(dir.clone()),
+            &config
+        ));
+        index.apply_delta(&delta);
+
+        assert!(index.find(&child).is_none(), "ghost child survived fold");
+        assert_eq!(index.search("child.txt", 10, 0).total, 0);
+        let idx = index.find(&dir).expect("replacement file missing");
+        assert!(!index.record(idx).is_deleted());
+        assert!(!index.record(idx).is_dir());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn evicted_delta_modified_dir_to_file_swap_drops_ghost_descendants() {
+        // Regression (issue #157): a type swap from directory to file whose
+        // removal/create events were dropped can still deliver a Modified
+        // event. The base directory's descendants must be tombstoned, while a
+        // plain metadata modify of a live directory keeps its children.
+        let base = temp_dir("delta-modified-swap");
+        let dir = base.join("swap");
+        let child = dir.join("child.txt");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&child, b"x").unwrap();
+
+        let mut index = Index::new();
+        let config = ScanConfig::with_roots(vec![base.clone()]);
+        apply(&mut index, &FsEvent::Created(base.clone()), &config);
+        assert!(index.find(&child).is_some());
+        let by_path = PathIndex::build(index.records(), index.paths());
+
+        // Delete the directory, reuse the path for a file, then replay only
+        // the modify (the removal and the create were dropped).
+        fs::remove_dir_all(&dir).unwrap();
+        fs::write(&dir, b"file").unwrap();
+
+        let mut delta = DeltaIndex::new();
+        assert!(apply_delta(
+            &mut delta,
+            &by_path,
+            index.records(),
+            index.paths(),
+            &FsEvent::Modified(dir.clone()),
+            &config
+        ));
+        index.apply_delta(&delta);
+
+        assert!(index.find(&child).is_none(), "ghost child survived fold");
+        assert_eq!(index.search("child.txt", 10, 0).total, 0);
+        let idx = index.find(&dir).expect("replacement file missing");
+        assert!(!index.record(idx).is_dir());
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -457,7 +457,11 @@ Item {
   function select(delta) {
     if (root.noMatch || root.results.length === 0) return
     root.cursorActive = true
-    root.selectedIndex = (root.selectedIndex + delta + root.results.length) % root.results.length
+    // JS `%` keeps the dividend's sign, so a negative sum (PageUp with a
+    // result page shorter than the jump) must be re-normalized or the cursor
+    // goes negative, the highlight disappears and Enter stops working.
+    var n = root.results.length
+    root.selectedIndex = ((root.selectedIndex + delta) % n + n) % n
     resultList.positionViewAtIndex(root.selectedIndex, ListView.Contain)
   }
 
@@ -825,8 +829,21 @@ Item {
 
               // Remove the last character and mirror the query to the bar.
               function backspace() {
-                if (root.filterText.length === 0) return
-                root.filterText = root.filterText.substring(0, root.filterText.length - 1)
+                var len = root.filterText.length
+                if (len === 0) return
+                // Remove a whole code point: when the query ends in a
+                // surrogate pair (an emoji, a CJK Ext-B filename), stripping
+                // one UTF-16 unit would leave a lone high surrogate that
+                // cannot round-trip through the query file or the daemon's
+                // JSON protocol.
+                var units = 1
+                if (len >= 2) {
+                  var tail = root.filterText.charCodeAt(len - 1)
+                  var head = root.filterText.charCodeAt(len - 2)
+                  if (tail >= 0xDC00 && tail <= 0xDFFF
+                      && head >= 0xD800 && head <= 0xDBFF) units = 2
+                }
+                root.filterText = root.filterText.substring(0, len - units)
                 root.selectedIndex = 0
                 root.writeQuery(root.filterText)
                 root.rebuild()
