@@ -82,9 +82,17 @@ fn apply_created(index: &mut Index, path: &Path, config: &ScanConfig) -> bool {
     let size = if is_dir { 0 } else { metadata.len() };
     let mtime = mtime_of(&metadata);
 
-    if index.find(path).is_none() {
-        index.insert_with_flags(path, is_dir, is_symlink, size, mtime);
+    // A create over an existing record is an update: the old record — and,
+    // when it was a live directory, its whole subtree — is stale once the
+    // path is reused (the directory was deleted while events were dropped,
+    // e.g. after a queue overflow). Tombstone it exactly like `Index::remove`
+    // before inserting the replacement, mirroring `delta_created`'s fix for
+    // the same ghost-descendant staleness in the evicted-delta overlay
+    // (issues 157 and 160).
+    if index.find(path).is_some() {
+        index.remove(path);
     }
+    index.insert_with_flags(path, is_dir, is_symlink, size, mtime);
     if is_dir {
         // A new directory may already contain files (e.g. a move-in).
         scan_subtree(index, path, config);
@@ -829,6 +837,43 @@ mod tests {
         assert!(!index.record(idx).is_dir());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn live_created_over_base_dir_drops_ghost_descendants() {
+        // Regression (issue #160): a Created event for a path that already has
+        // a base record inserted the replacement alongside it. When the old
+        // record was a live directory, its descendants stayed searchable
+        // ghosts until the next rescan; the replacement must tombstone the old
+        // subtree like `Index::remove` does, mirroring `delta_created`'s fix
+        // for the evicted-delta overlay (issue #157).
+        let base = temp_dir("live-created-swap");
+        let dir = base.join("swap");
+        let child = dir.join("child.txt");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&child, b"x").unwrap();
+
+        let mut index = Index::new();
+        let config = ScanConfig::with_roots(vec![base.clone()]);
+        apply(&mut index, &FsEvent::Created(base.clone()), &config);
+        assert!(index.find(&child).is_some());
+
+        // Delete the directory, reuse the path for a file, then replay only
+        // the create (the removal was dropped).
+        fs::remove_dir_all(&dir).unwrap();
+        fs::write(&dir, b"file").unwrap();
+
+        assert!(apply(&mut index, &FsEvent::Created(dir.clone()), &config));
+
+        assert!(
+            index.find(&child).is_none(),
+            "ghost child survived the create"
+        );
+        assert_eq!(index.search("child.txt", 10, 0).total, 0);
+        let idx = index.find(&dir).expect("replacement file missing");
+        assert!(!index.record(idx).is_deleted());
+        assert!(!index.record(idx).is_dir());
+        assert_eq!(index.record(idx).size as usize, "file".len());
     }
 
     #[test]

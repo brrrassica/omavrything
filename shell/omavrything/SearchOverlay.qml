@@ -827,6 +827,19 @@ Item {
                 root.rebuild()
               }
 
+              // Number of trailing UTF-16 units forming the last code point of
+              // `s` (2 when it ends in a surrogate pair, else 1).
+              function lastCodePointUnits(s) {
+                var len = s.length
+                if (len >= 2) {
+                  var tail = s.charCodeAt(len - 1)
+                  var head = s.charCodeAt(len - 2)
+                  if (tail >= 0xDC00 && tail <= 0xDFFF
+                      && head >= 0xD800 && head <= 0xDBFF) return 2
+                }
+                return 1
+              }
+
               // Remove the last character and mirror the query to the bar.
               function backspace() {
                 var len = root.filterText.length
@@ -836,14 +849,8 @@ Item {
                 // one UTF-16 unit would leave a lone high surrogate that
                 // cannot round-trip through the query file or the daemon's
                 // JSON protocol.
-                var units = 1
-                if (len >= 2) {
-                  var tail = root.filterText.charCodeAt(len - 1)
-                  var head = root.filterText.charCodeAt(len - 2)
-                  if (tail >= 0xDC00 && tail <= 0xDFFF
-                      && head >= 0xD800 && head <= 0xDBFF) units = 2
-                }
-                root.filterText = root.filterText.substring(0, len - units)
+                root.filterText = root.filterText.substring(
+                      0, len - lastCodePointUnits(root.filterText))
                 root.selectedIndex = 0
                 root.writeQuery(root.filterText)
                 root.rebuild()
@@ -876,7 +883,12 @@ Item {
                 visible: root.noMatch && root.filterText.length > 0
                   && inputText.contentWidth <= inputText.width
                 text: root.filterText.length > 0
-                  ? root.filterText.charAt(root.filterText.length - 1) : ""
+                  ? root.filterText.substring(
+                        root.filterText.length
+                        - input.lastCodePointUnits(root.filterText)) : ""
+                // Stripping a whole code point through the shared helper: with
+                // a surrogate-pair tail, `charAt(len - 1)` would render the
+                // lone low surrogate, losing the visible last character.
                 textFormat: Text.PlainText
                 color: "#e06c75"
                 font.family: root.fontFamily

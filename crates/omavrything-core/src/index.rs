@@ -2232,12 +2232,49 @@ impl Index {
             let is_exact = exact == Some(i);
 
             self.map_remove(&old_path);
-            // If the destination already exists (rename over an existing file or
-            // empty directory), tombstone the displaced record so it does not
-            // linger as a duplicate.
+            // If the destination already exists (rename over an existing file
+            // or empty directory), tombstone the displaced record so it does
+            // not linger as a duplicate. When it is a directory, its
+            // descendants are stale once the path is reused, so tombstone the
+            // whole subtree like `remove` does; otherwise the children remain
+            // searchable ghosts until the next rescan (issue 159).
             let existing = self.find_bytes(&new_path);
             if let Some(existing) = existing {
                 if existing != i && !self.records[existing as usize].is_deleted() {
+                    if self.records[existing as usize].is_dir() {
+                        let mut prefix = Vec::with_capacity(new_path.len() + 1);
+                        prefix.extend_from_slice(&new_path);
+                        prefix.push(b'/');
+                        let mut descendants: Vec<u32> = Vec::new();
+                        self.subtree.collect_under_path(
+                            &self.records,
+                            &self.paths,
+                            Some(existing),
+                            &new_path,
+                            &prefix,
+                            &mut descendants,
+                        );
+                        let mut buf: Vec<u8> = Vec::new();
+                        for &d in &descendants {
+                            // `collect_subtree` includes the root; the
+                            // displaced record itself is tombstoned below.
+                            if d == existing || self.records[d as usize].is_deleted() {
+                                continue;
+                            }
+                            buf.clear();
+                            write_full_path_bytes(
+                                &self.records[d as usize],
+                                &self.records,
+                                &self.paths,
+                                &mut buf,
+                            );
+                            if buf == new_path || buf.starts_with(&prefix) {
+                                self.records[d as usize].flags |= FLAG_DELETED;
+                                self.map_remove(&buf);
+                                self.live -= 1;
+                            }
+                        }
+                    }
                     self.records[existing as usize].flags |= FLAG_DELETED;
                     self.live -= 1;
                 }
@@ -3529,6 +3566,34 @@ mod tests {
         let out = index.search("new.txt", 10, 0);
         assert_eq!(out.hits.len(), 1);
         assert_eq!(out.hits[0].size, 1);
+    }
+
+    #[test]
+    fn rename_over_existing_directory_tombstones_its_subtree() {
+        // Regression (issue #159): a rename onto an existing directory
+        // tombstoned only the displaced record itself, leaving its
+        // descendants searchable ghosts until the next rescan.
+        let mut index = Index::new();
+        index.insert(Path::new("/home/sam/moved"), true, 0, 0);
+        index.insert(Path::new("/home/sam/moved/a.txt"), false, 1, 0);
+        index.insert(Path::new("/home/sam/moved/sub"), true, 0, 0);
+        index.insert(Path::new("/home/sam/moved/sub/b.txt"), false, 2, 0);
+        index.insert(Path::new("/home/sam/dest"), true, 0, 0);
+        index.insert(Path::new("/home/sam/dest/keep.txt"), false, 3, 0);
+        index.insert(Path::new("/home/sam/unrelated.txt"), false, 4, 0);
+        assert_eq!(index.len(), 7);
+
+        assert!(index.rename(Path::new("/home/sam/moved"), Path::new("/home/sam/dest")));
+        // The moved subtree (4 records) is now under dest; the displaced
+        // subtree (dest + keep.txt) is tombstoned.
+        assert_eq!(index.len(), 5);
+        assert!(index.find(Path::new("/home/sam/dest")).is_some());
+        assert!(index.find(Path::new("/home/sam/dest/a.txt")).is_some());
+        assert!(index.find(Path::new("/home/sam/dest/sub/b.txt")).is_some());
+        assert!(index.find(Path::new("/home/sam/dest/keep.txt")).is_none());
+        assert!(index.find(Path::new("/home/sam/unrelated.txt")).is_some());
+        assert_eq!(index.search("keep.txt", 10, 0).hits.len(), 0);
+        assert_eq!(index.search("a.txt", 10, 0).hits.len(), 1);
     }
 
     #[test]

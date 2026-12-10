@@ -274,6 +274,12 @@ impl Watcher {
                 self.pending_moves
                     .insert(event.cookie, (path, Instant::now()));
             } else {
+                // A MOVED_FROM without a cookie can never pair with a MOVED_TO
+                // (which is treated as a plain Created), so no timeout will
+                // expire for it. The moved subtree's kernel watches outlive the
+                // move, so forget them with the mappings like the expired-move
+                // path does; otherwise the watch budget leaks (issue 161).
+                self.forget_subtree(&path);
                 out.push(FsEvent::Removed(path));
             }
         } else if event.mask.contains(EventMask::MOVED_TO) {
@@ -443,6 +449,59 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn no_cookie_moved_from_drops_subtree_watches() {
+        // Regression (issue #161): a MOVED_FROM with cookie == 0 can never
+        // pair with a MOVED_TO (which is treated as a plain Created), so no
+        // expiry timeout will ever fire for it. Unlike the cookie-paired
+        // move-out, it is delivered immediately as a removal — and the moved
+        // subtree's kernel watches must be forgotten with the mappings, not
+        // leaked against max_user_watches.
+        let base =
+            std::env::temp_dir().join(format!("omavrything-watch-nocookie-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("moved/nested")).unwrap();
+
+        let mut watcher = Watcher::new().unwrap();
+        watcher.watch_dir(&base).unwrap();
+        assert_eq!(
+            watcher.watch_count(),
+            3,
+            "expected base + moved + nested to be watched"
+        );
+
+        // Drive `translate` directly with the base's real watch descriptor:
+        // `inotify::WatchDescriptor` cannot be constructed outside the crate's
+        // watcher, and a no-cookie MOVED_FROM is not producible from a modern
+        // kernel's pairing semantics.
+        let wd = watcher
+            .dirs
+            .iter()
+            .find(|(_, dir)| **dir == base)
+            .expect("base watch mapping missing")
+            .0
+            .clone();
+        let event = inotify::Event::<&std::ffi::OsStr> {
+            wd,
+            mask: EventMask::MOVED_FROM,
+            cookie: 0,
+            name: Some(std::ffi::OsStr::new("moved")),
+        };
+        let mut out = Vec::new();
+        watcher.translate(event, &mut out);
+        assert!(
+            matches!(out.as_slice(), [FsEvent::Removed(p)] if *p == base.join("moved")),
+            "expected a single Removed event for the moved directory, got {out:?}"
+        );
+        assert_eq!(
+            watcher.watch_count(),
+            1,
+            "moved subtree watches must be forgotten, not leaked"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
