@@ -124,6 +124,23 @@ fn print_line(line: &str) {
     }
 }
 
+/// Write the summary line to stderr, exiting quietly with 0 on a broken pipe.
+///
+/// The smoke test pipes stdout *and* stderr (`2>&1 | head -1`), so this line
+/// races with `head`'s exit: when every result line fit in the pipe buffer,
+/// `head` can close the pipe before the summary is written, and an unguarded
+/// `eprintln!` panics with "failed printing to stderr" (exit 101). Under the
+/// smoke script's `set -e` that kills the whole run with the panic message
+/// swallowed by the command capture — the exact silent-101 failure the job
+/// has hit intermittently.
+fn print_summary(line: &str) {
+    use std::io::Write;
+    let mut err = std::io::stderr().lock();
+    if writeln!(err, "{line}").is_err() {
+        std::process::exit(0);
+    }
+}
+
 fn search(query: &str, json: bool) -> i32 {
     let mut client = match SocketClient::connect_default() {
         Ok(client) => client,
@@ -170,12 +187,12 @@ fn search(query: &str, json: bool) -> i32 {
         for item in &response.results {
             print_line(&item.path);
         }
-        eprintln!(
+        print_summary(&format!(
             "{} of {} result(s) in {} ms",
             response.results.len(),
             response.total,
             response.took_ms
-        );
+        ));
     }
     0
 }
