@@ -739,7 +739,10 @@ impl WalkCtx<'_> {
 /// mounts even when they share the root's device (bind mounts, btrfs
 /// subvolumes). Read once per scan: the mount table can change between scans
 /// (hotplug), and one file read per scan is negligible next to the walk.
-fn mount_boundaries() -> HashSet<PathBuf> {
+///
+/// Shared with the watcher: `watch_dir` must not descend into nested mounts
+/// the scanner never indexes (issue 165).
+pub(crate) fn mount_boundaries() -> HashSet<PathBuf> {
     mounts::read_mountinfo()
         .unwrap_or_default()
         .into_iter()
