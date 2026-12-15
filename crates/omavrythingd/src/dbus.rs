@@ -522,6 +522,15 @@ impl Manager {
         #[zbus(connection)] connection: &zbus::Connection,
     ) -> zbus::fdo::Result<String> {
         authorize(&header, connection, polkit::ACTION).await?;
+        // The runtime NTFS-disabled gate binds this method too: without it, a
+        // polkit-authorized caller could still mount and index a partition by
+        // UUID after `SetConfig("ntfs", "false")`, which `mount_volume` (the
+        // fstype-probed sibling) already refuses (issue 163).
+        if !self.config.ntfs() {
+            return Err(zbus::fdo::Error::AccessDenied(
+                "NTFS support is disabled".into(),
+            ));
+        }
         // Admit before any blocking work, keyed by the stable UUID the caller
         // asked for (marketplace finding, 2026-12-04): a duplicate request for
         // a volume already being mounted queues no blocking task. The key
