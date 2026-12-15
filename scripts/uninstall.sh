@@ -145,6 +145,13 @@ if pgrep -x omavrythingd >/dev/null 2>&1; then
       sleep 0.1
     done
   fi
+  # The verification step 2 promises: a daemon that survives SIGKILL —
+  # realistic when it is stuck in uninterruptible I/O on an unresponsive
+  # mount — must stop the uninstall here, before any file is deleted, so the
+  # system is never left half-uninstalled (issue 167).
+  if pgrep -x omavrythingd >/dev/null 2>&1; then
+    die "a daemon is still running after SIGKILL (pids: $(pgrep -x omavrythingd | tr '\n' ' ')); nothing was removed — resolve it manually (e.g. an unresponsive mount) and re-run"
+  fi
 fi
 
 # 3. Remove the system-wide files installed by install.sh.
