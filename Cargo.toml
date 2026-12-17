@@ -49,7 +49,7 @@ rayon = "1"
 inotify = "0.11"
 libc = "0.2"
 memmap2 = "0.9"
-criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 
 # Release profile tuned for the daemon's resident footprint (rc6 RSS spike).
 # The default profile leaves 16 codegen units, no LTO, and full symbols, which
