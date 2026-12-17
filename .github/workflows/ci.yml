@@ -133,21 +133,21 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Restore the Cargo registry cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ env.CARGO_HOME }}
           key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-${{ runner.os }}-
 
       - name: Restore the Rust toolchain cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ env.RUSTUP_HOME }}
           key: rustup-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}
           restore-keys: rustup-${{ runner.os }}-
 
       - name: Restore the build cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ env.CARGO_TARGET_DIR }}
           key: target-${{ runner.os }}-${{ github.job }}-${{ hashFiles('Cargo.lock') }}
@@ -323,21 +323,21 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Restore the Cargo registry cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ env.CARGO_HOME }}
           key: cargo-fuzz-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-fuzz-${{ runner.os }}-
 
       - name: Restore the Rust toolchain cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ env.RUSTUP_HOME }}
           key: rustup-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}
           restore-keys: rustup-${{ runner.os }}-
 
       - name: Restore the build cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ env.CARGO_TARGET_DIR }}
           key: target-${{ runner.os }}-${{ github.job }}-${{ hashFiles('Cargo.lock') }}
@@ -650,21 +650,21 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Restore the Cargo registry cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ env.CARGO_HOME }}
           key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-${{ runner.os }}-
 
       - name: Restore the Rust toolchain cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ env.RUSTUP_HOME }}
           key: rustup-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}
           restore-keys: rustup-${{ runner.os }}-
 
       - name: Restore the build cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ env.CARGO_TARGET_DIR }}
           key: target-${{ runner.os }}-${{ github.job }}-${{ hashFiles('Cargo.lock') }}
