@@ -36,7 +36,7 @@ jobs:
     # build would consume. See the marketplace review finding.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # Build in a virtualenv: the self-hosted runner's system Python is
       # externally managed (PEP 668), so a bare `pip install` is refused.

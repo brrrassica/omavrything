@@ -132,7 +132,7 @@ jobs:
           flock /ci/cache/locks/pacman.lock \
             pacman -Syu --noconfirm --needed --overwrite '*' git curl zip rust
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           # Never persist a credential in a gate run.
           persist-credentials: false

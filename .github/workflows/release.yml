@@ -101,7 +101,7 @@ jobs:
           flock /ci/cache/locks/pacman.lock \
             pacman -Syu --noconfirm --needed --overwrite '*' git curl zip rust
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           # Check out the tag being released, not the default branch.
           ref: ${{ github.event.inputs.tag || github.ref }}
