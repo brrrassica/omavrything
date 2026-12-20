@@ -275,7 +275,7 @@ jobs:
           rm -rf "$tmp"
 
       - name: Create the GitHub release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           # Explicit token: `persist-credentials: false` above means the
           # checkout's git config carries no credential, so the release action
