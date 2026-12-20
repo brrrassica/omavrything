@@ -690,7 +690,7 @@ jobs:
       # state crosses a workflow boundary (unlike the release-cache volumes,
       # which are deliberately shared with nothing).
       - name: Upload the release binaries
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: omavrything-release-binaries
           path: |
@@ -698,7 +698,7 @@ jobs:
             bin/omavry
 
       - name: Upload the release archive
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: omavrything-release-archive
           # Include the .sha256 asset: scripts/fetch-daemon.sh verifies the
@@ -771,7 +771,7 @@ jobs:
         run: scripts/package-release.sh
 
       - name: Upload the release binaries
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: omavrything-release-binaries
           path: |
@@ -779,7 +779,7 @@ jobs:
             bin/omavry
 
       - name: Upload the release archive
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: omavrything-release-archive
           path: |
