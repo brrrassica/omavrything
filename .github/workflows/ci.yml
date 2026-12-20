@@ -130,24 +130,24 @@ jobs:
       - name: Install dependencies
         run: pacman -Syu --noconfirm --needed --overwrite '*' git curl
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Restore the Cargo registry cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ env.CARGO_HOME }}
           key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-${{ runner.os }}-
 
       - name: Restore the Rust toolchain cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ env.RUSTUP_HOME }}
           key: rustup-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}
           restore-keys: rustup-${{ runner.os }}-
 
       - name: Restore the build cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ env.CARGO_TARGET_DIR }}
           key: target-${{ runner.os }}-${{ github.job }}-${{ hashFiles('Cargo.lock') }}
@@ -246,7 +246,7 @@ jobs:
           flock /ci/selfhost/locks/pacman.lock \
             pacman -Syu --noconfirm --needed --overwrite '*' git curl
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # No actions/cache steps: the cargo/rustup/target caches are the
       # bind-mounted /ci/selfhost/cargo volume and survive on local disk across
@@ -294,7 +294,7 @@ jobs:
       - name: Install dependencies
         run: pacman -Syu --noconfirm --needed --overwrite '*' git qt6-declarative
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Lint the shell plugin QML
         run: scripts/lint-qml.sh
@@ -320,24 +320,24 @@ jobs:
       - name: Install dependencies
         run: pacman -Syu --noconfirm --needed --overwrite '*' git curl
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Restore the Cargo registry cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ env.CARGO_HOME }}
           key: cargo-fuzz-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-fuzz-${{ runner.os }}-
 
       - name: Restore the Rust toolchain cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ env.RUSTUP_HOME }}
           key: rustup-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}
           restore-keys: rustup-${{ runner.os }}-
 
       - name: Restore the build cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ env.CARGO_TARGET_DIR }}
           key: target-${{ runner.os }}-${{ github.job }}-${{ hashFiles('Cargo.lock') }}
@@ -422,7 +422,7 @@ jobs:
           flock /ci/selfhost/locks/pacman.lock \
             pacman -Syu --noconfirm --needed --overwrite '*' git curl
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Point target/ at the cache
         run: |
@@ -472,7 +472,7 @@ jobs:
     name: daemon-checksums.txt is a superset of main
     runs-on: ${{ fromJSON(((github.event_name == 'push' && github.ref == 'refs/heads/develop') || (github.event_name == 'pull_request' && github.event.pull_request.user.login == 'brrrassica')) && '["self-hosted","opencode-sam"]' || '"ubuntu-latest"') }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -526,7 +526,7 @@ jobs:
       # which fails with "Resource not accessible by integration" without this.
       checks: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
@@ -566,13 +566,13 @@ jobs:
       - name: Install dependencies
         run: pacman -Syu --noconfirm --needed --overwrite '*' git curl zip unzip
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # The release binaries built once by `package`. Artifacts are scoped to
       # this workflow run, so no state is shared with any other run or any
       # privileged context.
       - name: Download the release binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: omavrything-release-binaries
           path: bin
@@ -584,7 +584,7 @@ jobs:
       # assertions run against the exact bytes that were built instead of
       # silently skipping.
       - name: Download the release archive
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: omavrything-release-archive
           path: dist
@@ -608,11 +608,11 @@ jobs:
       - name: Install dependencies
         run: pacman -Syu --noconfirm --needed --overwrite '*' git curl python
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # The release binaries built once by `package`, run-scoped artifacts only.
       - name: Download the release binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: omavrything-release-binaries
           path: bin
@@ -647,24 +647,24 @@ jobs:
       - name: Install dependencies
         run: pacman -Syu --noconfirm --needed --overwrite '*' git curl zip
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Restore the Cargo registry cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ env.CARGO_HOME }}
           key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-${{ runner.os }}-
 
       - name: Restore the Rust toolchain cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ env.RUSTUP_HOME }}
           key: rustup-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}
           restore-keys: rustup-${{ runner.os }}-
 
       - name: Restore the build cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ env.CARGO_TARGET_DIR }}
           key: target-${{ runner.os }}-${{ github.job }}-${{ hashFiles('Cargo.lock') }}
@@ -690,7 +690,7 @@ jobs:
       # state crosses a workflow boundary (unlike the release-cache volumes,
       # which are deliberately shared with nothing).
       - name: Upload the release binaries
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: omavrything-release-binaries
           path: |
@@ -698,7 +698,7 @@ jobs:
             bin/omavry
 
       - name: Upload the release archive
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: omavrything-release-archive
           # Include the .sha256 asset: scripts/fetch-daemon.sh verifies the
@@ -752,7 +752,7 @@ jobs:
           flock /ci/selfhost/locks/pacman.lock \
             pacman -Syu --noconfirm --needed --overwrite '*' git curl zip
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Point target/ at the cache
         run: |
@@ -771,7 +771,7 @@ jobs:
         run: scripts/package-release.sh
 
       - name: Upload the release binaries
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: omavrything-release-binaries
           path: |
@@ -779,7 +779,7 @@ jobs:
             bin/omavry
 
       - name: Upload the release archive
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: omavrything-release-archive
           path: |
