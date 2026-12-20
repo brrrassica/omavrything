@@ -572,7 +572,7 @@ jobs:
       # this workflow run, so no state is shared with any other run or any
       # privileged context.
       - name: Download the release binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: omavrything-release-binaries
           path: bin
@@ -584,7 +584,7 @@ jobs:
       # assertions run against the exact bytes that were built instead of
       # silently skipping.
       - name: Download the release archive
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: omavrything-release-archive
           path: dist
@@ -612,7 +612,7 @@ jobs:
 
       # The release binaries built once by `package`, run-scoped artifacts only.
       - name: Download the release binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: omavrything-release-binaries
           path: bin
