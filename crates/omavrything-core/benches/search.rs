@@ -5,9 +5,10 @@
 //! matches ~1000 files). Both scan every record, so the numbers reflect the
 //! linear-scan cost the architecture targets at sub-20 ms for 1M files.
 
+use std::hint::black_box;
 use std::path::Path;
 
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group, criterion_main};
 use omavrything_core::index::{FsKind, Index};
 use omavrything_core::snapshot::{self, IndexImage};
 
