@@ -65,3 +65,9 @@ c89130c17b6486b96b3cffa0e503efb4e06a1113ee8d1cfad9ddbcabcc08f264  omavrything-0.
 310251eedda6db15b8f14139a8f4152644e39ac4dcec9f77824fa4e2fb127877  omavrything-0.2.11-x86_64/bin/omavrythingd
 087c3e0c37de6437a75ac5f3995a47a488efdf0d6e5bc8fe99c438a5f2186e88  omavrything-0.2.11-x86_64/bin/omavry
 ea420dd0ada9de01310cf53fe93396968a740e56b3569753a4672f2f40cdd233  omavrything-0.2.11-x86_64.zip
+a2a05e69df5be543644acf0ac9ad3ee46d3d26090ff95b7c3f816bf7246fa636  omavrything-0.3.0-x86_64/bin/omavrythingd
+c2770a5d891fc8e2c3c026f4c4be9badd126a1a7826550ae41698e43ba735b8b  omavrything-0.3.0-x86_64/bin/omavry
+2c98f12bd4dd417df9353c47dbf52e4f732f8ce8dd49d550c106fc05ce5e57fa  omavrything-0.3.0-x86_64.zip
+4a0ec61b77d3f97ce2a2c5d0b4fb36738755c5d024f3e810b0eefc2ff2883d8c  omavrything-0.3.0-aarch64/bin/omavrythingd
+ebd9438c5348ae62312ed6ee6b3d5825eb638ea1345523e24e617713af34a33b  omavrything-0.3.0-aarch64/bin/omavry
+d089faa5947d902e4d735fffb92ccf94752d5fbca21ce80946e4df54d3c14d43  omavrything-0.3.0-aarch64.zip
