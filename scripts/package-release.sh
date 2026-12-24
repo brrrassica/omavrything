@@ -101,12 +101,17 @@ install -m755 "$bindir/omavry" "$stage/bin/omavry"
 checksums="$dist/daemon-checksums.txt"
 base_checksums="$here/scripts/daemon-checksums.txt"
 [[ -f "$base_checksums" ]] || : > "$base_checksums"
-# Start from the committed file (keeping its header comments and other
+# Start from the committed file (keeping its header comments and OLDER
 # releases' entries) UNION the entries a previous run of this script in the
 # same dist/ directory generated (e.g. the host archive built before this
-# --target run), dropping any stale entries for this version+arch. Each run
-# only rewrites its own version+arch entries; the others must survive so one
-# generated file covers every archive the release publishes.
+# --target run), dropping EVERY entry of the CURRENT version — all arches,
+# binaries and zip. Two reasons this must span arches, not just this run's:
+# the other arch's committed ZIP digest must never land inside this archive
+# (a cross-reference between the two archives' pins that could never
+# converge — each would have to contain the other's committed digest), and
+# the union would otherwise carry duplicate lines for entries both the
+# committed file and a previous run generated. Older releases' entries must
+# survive so one committed file keeps covering every release (superset rule).
 # Read the previous generated file into a temp first: writing $checksums and
 # reading it in the same pipeline would truncate before the read.
 prev_tmp="$(mktemp "$dist/.daemon-checksums-prev.XXXXXX")"
@@ -115,7 +120,7 @@ cp "$checksums" "$prev_tmp" 2>/dev/null || : > "$prev_tmp"
 {
   cat "$base_checksums"
   cat "$prev_tmp"
-} | grep -v -E "^[0-9a-f]{64}[[:space:]]+${name}(/bin/(omavrythingd|omavry)|\.zip)$" \
+} | grep -v -E "^[0-9a-f]{64}[[:space:]]+omavrything-${version//./[.]}(-[^/]*)?(/bin/(omavrythingd|omavry)|\.zip)$" \
   > "$checksums" || true
 for bin in omavrythingd omavry; do
   printf '%s  %s\n' \
