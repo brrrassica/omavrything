@@ -9,7 +9,7 @@ runs where, and how to register the arm64 runner.
 
 | Stage | x86_64 (self-hosted Arch runner) | arm64 (Raspberry Pi 4, Debian) |
 |---|---|---|
-| PR validation | hosted jobs; plus `cross-check aarch64` — `cargo check --target aarch64-unknown-linux-gnu`, no cross linker needed | — |
+| PR validation | hosted jobs; plus `cross-check aarch64` — `cargo check --target aarch64-unknown-linux-gnu` (installs `aarch64-linux-gnu-gcc`: C-compiling build scripts like alloca's probe the target CC even without linking) | — |
 | Push CI (develop/main) | full suite; plus `cross-check` | `test-arm64`: fmt, clippy, test, test --release in an Arch container |
 | Release / gate builds | host x86_64 archive **and** the cross-compiled `aarch64` archive (digest-pinned, verified together) | — |
 | Plugin bootstrap / installer | `omavrything-<version>-x86_64.zip` | `omavrything-<version>-aarch64.zip`; `fetch-daemon.sh` and `install.sh` pick the asset by `uname -m` |

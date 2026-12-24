@@ -568,7 +568,11 @@ jobs:
       CARGO_TARGET_DIR: ${{ github.workspace }}/.ci-target/${{ github.job }}/${{ github.event_name }}-${{ github.ref_name }}
     steps:
       - name: Install dependencies
-        run: pacman -Syu --noconfirm --needed --overwrite '*' git curl
+        # aarch64-linux-gnu-gcc is needed even for `cargo check`: build
+        # scripts of C-compiling dependencies (alloca) probe the target C
+        # compiler and fail with ToolNotFound when it is absent. No cross
+        # LINKER is needed — check never links.
+        run: pacman -Syu --noconfirm --needed --overwrite '*' git curl aarch64-linux-gnu-gcc
 
       - uses: actions/checkout@v7
 
@@ -600,7 +604,9 @@ jobs:
       - name: Put the cargo/rustup shims on PATH
         run: echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
 
-      # No linker needed: `cargo check` type-checks without linking.
+      # No linker needed — `cargo check` type-checks without linking — but the
+      # target C compiler must exist for C-compiling build scripts (alloca);
+      # the Install dependencies step provides it.
       - name: Cross-check the workspace for aarch64
         run: cargo check --workspace --all-targets --all-features --target aarch64-unknown-linux-gnu
 
