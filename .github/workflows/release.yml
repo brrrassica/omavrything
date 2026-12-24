@@ -241,18 +241,21 @@ jobs:
         run: |
           set -euo pipefail
           args=()
-          while IFS='|' read -r pkg ver; do
-            cached="/var/cache/pacman/pkg/${pkg}-${ver}-x86_64.pkg.tar.zst"
+          # glibc and linux-api-headers are arch=any packages: the cache path
+          # and the archive URL must use -any, not -x86_64 (a -x86_64 URL 404s
+          # on archive.archlinux.org).
+          while IFS='|' read -r pkg ver parch; do
+            cached="/var/cache/pacman/pkg/${pkg}-${ver}-${parch}.pkg.tar.zst"
             if [[ -f "$cached" ]]; then
               args+=("$cached")
             else
-              args+=("https://archive.archlinux.org/packages/${pkg:0:1}/${pkg}/${pkg}-${ver}-x86_64.pkg.tar.zst")
+              args+=("https://archive.archlinux.org/packages/${pkg:0:1}/${pkg}/${pkg}-${ver}-${parch}.pkg.tar.zst")
             fi
           done <<'PINNED'
-          aarch64-linux-gnu-binutils|2.47-1
-          aarch64-linux-gnu-gcc|16.2.0-1
-          aarch64-linux-gnu-glibc|2.44-1
-          aarch64-linux-gnu-linux-api-headers|7.0-1
+          aarch64-linux-gnu-binutils|2.47-1|x86_64
+          aarch64-linux-gnu-gcc|16.2.0-1|x86_64
+          aarch64-linux-gnu-glibc|2.44-1|any
+          aarch64-linux-gnu-linux-api-headers|7.0-1|any
           PINNED
           flock /ci/cache/locks/pacman.lock pacman -U --noconfirm "${args[@]}"
           aarch64-linux-gnu-gcc --version | head -1
