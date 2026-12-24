@@ -602,7 +602,15 @@ jobs:
 
   test-arm64:
     name: fmt, clippy, test, build (self-hosted, ARM64)
-    if: ${{ github.event_name == 'push' }}
+    # The arm64 runner is a Raspberry Pi that is not always online. PR jobs
+    # would queue forever behind it, so this job never runs on PRs, and on
+    # pushes it is gated behind the ARM64_RUNNER repo variable: set it to
+    # "ready" once the Pi runner is registered (docs/arm64-ci.md). Until then
+    # the job is skipped cleanly instead of leaving runs perpetually queued.
+    # It deliberately does NOT run the performance budgets — those are
+    # calibrated on the x86_64 runner and a Pi would fail them on hardware
+    # speed alone.
+    if: ${{ github.event_name == 'push' && vars.ARM64_RUNNER == 'ready' }}
     runs-on: [self-hosted, linux, ARM64]
     container:
       # Floating tag ON PURPOSE: this is a test job, not the digest-pinned
