@@ -467,7 +467,7 @@ dependencies = [
 
 [[package]]
 name = "omavrything-cli"
-version = "0.2.11"
+version = "0.3.0"
 dependencies = [
  "omavrything-client",
  "omavrything-core",
@@ -477,7 +477,7 @@ dependencies = [
 
 [[package]]
 name = "omavrything-client"
-version = "0.2.11"
+version = "0.3.0"
 dependencies = [
  "libc",
  "omavrything-core",
@@ -488,7 +488,7 @@ dependencies = [
 
 [[package]]
 name = "omavrything-core"
-version = "0.2.11"
+version = "0.3.0"
 dependencies = [
  "criterion",
  "inotify",
@@ -502,11 +502,11 @@ dependencies = [
 
 [[package]]
 name = "omavrything-ntfs"
-version = "0.2.11"
+version = "0.3.0"
 
 [[package]]
 name = "omavrythingd"
-version = "0.2.11"
+version = "0.3.0"
 dependencies = [
  "libc",
  "memmap2",
