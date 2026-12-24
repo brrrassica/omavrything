@@ -101,27 +101,39 @@ install -m755 "$bindir/omavry" "$stage/bin/omavry"
 checksums="$dist/daemon-checksums.txt"
 base_checksums="$here/scripts/daemon-checksums.txt"
 [[ -f "$base_checksums" ]] || : > "$base_checksums"
-# Start from the committed file (keeping its header comments and OLDER
-# releases' entries) UNION the entries a previous run of this script in the
-# same dist/ directory generated (e.g. the host archive built before this
-# --target run), dropping EVERY entry of the CURRENT version — all arches,
-# binaries and zip. Two reasons this must span arches, not just this run's:
-# the other arch's committed ZIP digest must never land inside this archive
-# (a cross-reference between the two archives' pins that could never
-# converge — each would have to contain the other's committed digest), and
-# the union would otherwise carry duplicate lines for entries both the
-# committed file and a previous run generated. Older releases' entries must
-# survive so one committed file keeps covering every release (superset rule).
+# The generated file has two consumers with different needs: the copy staged
+# INTO the archive (per-binary pins for the current version), and the outer
+# dist/daemon-checksums.txt that checksums-add.sh merges (which must also
+# carry the other arch's freshly built entries, including its zip digest, so
+# one release pins every artifact).
+#
+# Start from the committed file with EVERY entry of the CURRENT version
+# dropped — all arches, binaries and zip:
+#   * the other arch's committed ZIP digest must never land inside this
+#     archive: each archive containing the other's committed digest is a
+#     cross-reference that can never converge (gate #2: aarch64.zip pinned
+#     d089faa…, built f39166ae…),
+#   * older releases' pins must survive so the committed file stays a
+#     superset,
+#   * no current-version pin may appear twice.
+# A previous run of this script in the same dist/ directory (the host
+# archive built before this --target run) contributes exactly its
+# CURRENT-version entries for OTHER arches — its fresh binary pins and its
+# archive digest. Its older-release lines are already in the base, and its
+# own-arch entries are regenerated below, so both are excluded; taking the
+# base as the single source of older lines also keeps every line exactly
+# once (a plain union would duplicate them, and the duplication would leak
+# into the archive bytes).
 # Read the previous generated file into a temp first: writing $checksums and
 # reading it in the same pipeline would truncate before the read.
 prev_tmp="$(mktemp "$dist/.daemon-checksums-prev.XXXXXX")"
 trap 'rm -f "$prev_tmp"' EXIT
 cp "$checksums" "$prev_tmp" 2>/dev/null || : > "$prev_tmp"
-{
-  cat "$base_checksums"
-  cat "$prev_tmp"
-} | grep -v -E "^[0-9a-f]{64}[[:space:]]+omavrything-${version//./[.]}(-[^/]*)?(/bin/(omavrythingd|omavry)|\.zip)$" \
-  > "$checksums" || true
+current_re="^[0-9a-f]{64}[[:space:]]+omavrything-${version//./[.]}(-[^/]*)?(/bin/(omavrythingd|omavry)|\.zip)$"
+grep -v -E "$current_re" "$base_checksums" > "$checksums" || true
+grep -E "$current_re" "$prev_tmp" \
+  | grep -v -E "^[0-9a-f]{64}[[:space:]]+${name}(/bin/(omavrythingd|omavry)|\.zip)$" \
+  >> "$checksums" || true
 for bin in omavrythingd omavry; do
   printf '%s  %s\n' \
     "$(sha256sum "$stage/bin/$bin" | awk '{print $1}')" \
