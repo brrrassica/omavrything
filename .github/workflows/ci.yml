@@ -552,7 +552,11 @@ jobs:
   # =========================================================================
   cross-check:
     name: cross-check aarch64 (hosted, Arch)
-    if: ${{ !((github.event_name == 'push' && github.ref == 'refs/heads/develop') || (github.event_name == 'pull_request' && github.event.pull_request.user.login == 'brrrassica')) }}
+    # No `if`: this runs on EVERY push and PR, on the hosted path too. The
+    # self-hosted path skips the other hosted build jobs, but arch coverage
+    # must not depend on which runner serves the rest of CI — until the Pi
+    # registers (ARM64_RUNNER=ready) this is the only aarch64 check on
+    # develop pushes.
     runs-on: ubuntu-latest
     container:
       # archlinux:base-devel pinned by digest; see the header comment.
