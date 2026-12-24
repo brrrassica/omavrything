@@ -228,6 +228,55 @@ jobs:
       - name: Build the release archive
         run: scripts/package-release.sh "${{ steps.tag.outputs.version }}"
 
+      # The aarch64 artifact (issue #169): the workspace is cross-compiled on
+      # this x86_64 runner. The Arch `rust` package ships host std only, so the
+      # cross build uses the pinned rustup toolchain (the same 1.99.1 compiler
+      # release the host build uses) with the aarch64 std, linked by the Arch
+      # cross gcc. Every cross toolchain input is version-pinned like rust/lld
+      # so the digests cannot drift with the mirror, and the rustup
+      # installation lives on EPHEMERAL in-container paths — never in the
+      # persistent release cache — so gate and release reproduce the same
+      # binaries from the same pins.
+      - name: Install the aarch64 cross toolchain
+        run: |
+          set -euo pipefail
+          args=()
+          while IFS='|' read -r pkg ver; do
+            cached="/var/cache/pacman/pkg/${pkg}-${ver}-x86_64.pkg.tar.zst"
+            if [[ -f "$cached" ]]; then
+              args+=("$cached")
+            else
+              args+=("https://archive.archlinux.org/packages/${pkg:0:1}/${pkg}/${pkg}-${ver}-x86_64.pkg.tar.zst")
+            fi
+          done <<'PINNED'
+          aarch64-linux-gnu-binutils|2.47-1
+          aarch64-linux-gnu-gcc|16.2.0-1
+          aarch64-linux-gnu-glibc|2.44-1
+          aarch64-linux-gnu-linux-api-headers|7.0-1
+          PINNED
+          flock /ci/cache/locks/pacman.lock pacman -U --noconfirm "${args[@]}"
+          aarch64-linux-gnu-gcc --version | head -1
+
+      - name: Install the pinned rustup toolchain for the cross build
+        run: |
+          set -euo pipefail
+          rm -rf /ci/rustup /ci/rustup-cargo
+          mkdir -p /ci/rustup /ci/rustup-cargo
+          export RUSTUP_HOME=/ci/rustup CARGO_HOME=/ci/rustup-cargo
+          curl --proto '=https' --tlsv1.2 --retry 10 --retry-connrefused \
+            --location --silent --show-error --fail https://sh.rustup.rs \
+            | sh -s -- -y --no-modify-path \
+              --default-toolchain 1.99.1 --profile minimal \
+              --target aarch64-unknown-linux-gnu
+          /ci/rustup-cargo/bin/rustc -vV | grep -E '^(release|commit-hash)'
+
+      - name: Build the aarch64 release archive
+        run: scripts/package-release.sh --target aarch64-unknown-linux-gnu "${{ steps.tag.outputs.version }}"
+        env:
+          RUSTUP_HOME: /ci/rustup
+          CARGO_HOME: /ci/rustup-cargo
+          PATH: /ci/rustup-cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
       # The archive and both binaries must match the digests committed in the
       # tagged tree. If this fails, the release is not the reviewed artifact:
       # fail before creating the GitHub release rather than re-pinning it.

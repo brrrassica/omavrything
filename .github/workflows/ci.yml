@@ -537,6 +537,129 @@ jobs:
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
 
+  # =========================================================================
+  # aarch64 coverage (#169).
+  #
+  # cross-check runs everywhere (PRs included): `cargo check` for the
+  # aarch64 target needs no cross linker and catches architecture
+  # regressions (target_arch cfgs, pointer/usize assumptions) on every PR.
+  #
+  # test-arm64 is the native arm64 job on the Raspberry Pi runner. It runs
+  # on pushes only: the Pi is not always online, and a PR job keyed to it
+  # would queue forever while it is down. It deliberately does NOT run the
+  # performance budgets — those are calibrated on the x86_64 runner and a
+  # Pi would fail them on hardware speed alone. See docs/arm64-ci.md.
+  # =========================================================================
+  cross-check:
+    name: cross-check aarch64 (hosted, Arch)
+    if: ${{ !((github.event_name == 'push' && github.ref == 'refs/heads/develop') || (github.event_name == 'pull_request' && github.event.pull_request.user.login == 'brrrassica')) }}
+    runs-on: ubuntu-latest
+    container:
+      # archlinux:base-devel pinned by digest; see the header comment.
+      image: archlinux@sha256:996c3a1d6b0d87b01242f6fcd8cfa3ad3eece1a67ab5c8f108e20af1d7b97bdd
+    env:
+      CARGO_HOME: ${{ github.workspace }}/.ci-cargo
+      RUSTUP_HOME: ${{ github.workspace }}/.ci-rustup
+      RUSTUP_TOOLCHAIN: 1.99.1
+      CARGO_TARGET_DIR: ${{ github.workspace }}/.ci-target/${{ github.job }}/${{ github.event_name }}-${{ github.ref_name }}
+    steps:
+      - name: Install dependencies
+        run: pacman -Syu --noconfirm --needed --overwrite '*' git curl
+
+      - uses: actions/checkout@v7
+
+      - name: Restore the Cargo registry cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.CARGO_HOME }}
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      - name: Restore the Rust toolchain cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.RUSTUP_HOME }}
+          key: rustup-arm64-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}
+          restore-keys: rustup-arm64-${{ runner.os }}-
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+          targets: aarch64-unknown-linux-gnu
+
+      - name: Point target/ at the cache
+        run: |
+          mkdir -p "$CARGO_TARGET_DIR"
+          rm -rf target
+          ln -s "$CARGO_TARGET_DIR" target
+      - name: Put the cargo/rustup shims on PATH
+        run: echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+
+      # No linker needed: `cargo check` type-checks without linking.
+      - name: Cross-check the workspace for aarch64
+        run: cargo check --workspace --all-targets --all-features --target aarch64-unknown-linux-gnu
+
+  test-arm64:
+    name: fmt, clippy, test, build (self-hosted, ARM64)
+    if: ${{ github.event_name == 'push' }}
+    runs-on: [self-hosted, linux, ARM64]
+    container:
+      # Floating tag ON PURPOSE: this is a test job, not the digest-pinned
+      # release build, and the pinned manifest digest may not carry an arm64
+      # variant at all. The Pi runner setup is in docs/arm64-ci.md.
+      image: archlinux:base-devel
+    env:
+      CARGO_HOME: ${{ github.workspace }}/.ci-cargo
+      RUSTUP_HOME: ${{ github.workspace }}/.ci-rustup
+      RUSTUP_TOOLCHAIN: 1.99.1
+      CARGO_TARGET_DIR: ${{ github.workspace }}/.ci-target/${{ github.job }}/${{ github.event_name }}-${{ github.ref_name }}
+    steps:
+      - name: Install dependencies
+        run: pacman -Syu --noconfirm --needed --overwrite '*' git curl
+
+      - uses: actions/checkout@v7
+
+      - name: Restore the Cargo registry cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.CARGO_HOME }}
+          key: cargo-arm64-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-arm64-
+
+      - name: Restore the Rust toolchain cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.RUSTUP_HOME }}
+          key: rustup-arm64-${{ env.RUSTUP_TOOLCHAIN }}
+          restore-keys: rustup-arm64-
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+          components: rustfmt, clippy
+
+      - name: Point target/ at the cache
+        run: |
+          mkdir -p "$CARGO_TARGET_DIR"
+          rm -rf target
+          ln -s "$CARGO_TARGET_DIR" target
+      - name: Put the cargo/rustup shims on PATH
+        run: echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Test
+        run: cargo test --all-features
+
+      - name: Test (release)
+        run: cargo test --release --all-features
+
   # The smoke test exercises install -> use -> uninstall against the SAME
   # release binaries the `package` job built and published as artifacts, instead
   # of recompiling the workspace a third time. It stays a full E2E check; only
