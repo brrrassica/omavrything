@@ -8,9 +8,10 @@
 //! Watch-limit exhaustion (`ENOSPC`) is recorded rather than fatal, so the
 //! periodic rescan can act as the safety net.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -19,6 +20,7 @@ use inotify::{EventMask, Inotify, WatchDescriptor, WatchMask};
 
 use crate::glob::GlobSet;
 use crate::live::FsEvent;
+use crate::scan::mount_boundaries;
 
 /// How long to wait for a `MOVED_TO` to pair with a `MOVED_FROM` before treating
 /// the move as a removal. In-tree moves pair within the same read batch, so this
@@ -83,8 +85,21 @@ impl Watcher {
 
     /// Recursively watch `dir` and all of its subdirectories.
     ///
-    /// Iterative (not recursive) so a deep tree cannot overflow the stack.
+    /// Iterative (not recursive) so a deep tree cannot overflow the stack, and
+    /// guarded so a pathological tree cannot loop forever: nested mounts are
+    /// not crossed (the scanner never indexes them, so their events would only
+    /// be discarded) and a `(dev, inode)` visited set breaks bind-mount cycles
+    /// where `read_dir` would keep yielding the bind target (issue 165).
     pub fn watch_dir(&mut self, dir: &Path) -> io::Result<()> {
+        let boundaries = mount_boundaries();
+        let root_meta = fs::metadata(dir).ok();
+        let root_dev = root_meta.as_ref().map(|m| m.dev());
+        // The root's own key starts in the set: a bind mount of the root onto
+        // its own descendant must not re-enter it.
+        let mut visited: HashSet<(u64, u64)> = HashSet::new();
+        if let Some(m) = root_meta.as_ref() {
+            visited.insert((m.dev(), m.ino()));
+        }
         let mut stack = vec![dir.to_path_buf()];
         while let Some(current) = stack.pop() {
             // Skip excluded subtrees: the scanner never indexes them, so
@@ -111,9 +126,30 @@ impl Watcher {
                     // directory is indexed as one symlink record, so descending
                     // through it would watch a subtree (and alias a watch
                     // descriptor) that has no index entries.
-                    if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                        stack.push(entry.path());
+                    if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                        continue;
                     }
+                    let path = entry.path();
+                    // Mountinfo prunes nested mounts that share the root's
+                    // device (bind mounts, subvolumes); the walk root itself
+                    // is, of course, entered.
+                    if path != dir && boundaries.contains(&path) {
+                        continue;
+                    }
+                    // Directories are stat'd here (as in the scanner) so the
+                    // device can be compared and cycles detected.
+                    let Ok(m) = entry.metadata() else {
+                        continue;
+                    };
+                    if let Some(root_dev) = root_dev {
+                        if m.dev() != root_dev {
+                            continue;
+                        }
+                    }
+                    if !visited.insert((m.dev(), m.ino())) {
+                        continue;
+                    }
+                    stack.push(path);
                 }
             }
         }
@@ -274,6 +310,12 @@ impl Watcher {
                 self.pending_moves
                     .insert(event.cookie, (path, Instant::now()));
             } else {
+                // A MOVED_FROM without a cookie can never pair with a MOVED_TO
+                // (which is treated as a plain Created), so no timeout will
+                // expire for it. The moved subtree's kernel watches outlive the
+                // move, so forget them with the mappings like the expired-move
+                // path does; otherwise the watch budget leaks (issue 161).
+                self.forget_subtree(&path);
                 out.push(FsEvent::Removed(path));
             }
         } else if event.mask.contains(EventMask::MOVED_TO) {
@@ -303,6 +345,7 @@ impl Watcher {
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::process::Command;
     use std::time::Instant;
 
     /// Poll the watcher until an event matching `pred` arrives or the timeout
@@ -321,6 +364,45 @@ mod tests {
             }
         }
         None
+    }
+
+    #[test]
+    fn a_bind_mount_cycle_does_not_loop_the_watch_traversal() {
+        // Regression (issue 165): `watch_dir` descended into bind mounts (same
+        // device, no dev mismatch) and, for a bind of a directory onto its own
+        // descendant, `read_dir` kept yielding the bind target — the traversal
+        // never terminated. Needs mount privileges; skipped without them.
+        let base =
+            std::env::temp_dir().join(format!("omavrything-watch-bind-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("sub/deeper")).unwrap();
+        fs::write(base.join("sub/a.txt"), b"x").unwrap();
+
+        let mounted = Command::new("mount")
+            .args(["--bind"])
+            .arg(base.join("sub"))
+            .arg(base.join("sub/deeper"))
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !mounted {
+            let _ = fs::remove_dir_all(&base);
+            println!("skip - bind-mount cycle test (no mount privileges)");
+            return;
+        }
+
+        let mut watcher = Watcher::new().unwrap();
+        watcher.watch_dir(&base).expect("watch_dir must terminate");
+
+        // The real subtree (base, sub) is watched; the mount point itself is
+        // not (the mountinfo boundary set prunes it), and the cycle target is
+        // neither watched twice nor descended into forever. When mountinfo is
+        // unreadable, the visited (dev, inode) set still stops the loop, since
+        // the bind target shares `sub`'s device and inode.
+        assert_eq!(watcher.watch_count(), 2);
+
+        let _ = Command::new("umount").arg(base.join("sub/deeper")).status();
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -443,6 +525,59 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn no_cookie_moved_from_drops_subtree_watches() {
+        // Regression (issue #161): a MOVED_FROM with cookie == 0 can never
+        // pair with a MOVED_TO (which is treated as a plain Created), so no
+        // expiry timeout will ever fire for it. Unlike the cookie-paired
+        // move-out, it is delivered immediately as a removal — and the moved
+        // subtree's kernel watches must be forgotten with the mappings, not
+        // leaked against max_user_watches.
+        let base =
+            std::env::temp_dir().join(format!("omavrything-watch-nocookie-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("moved/nested")).unwrap();
+
+        let mut watcher = Watcher::new().unwrap();
+        watcher.watch_dir(&base).unwrap();
+        assert_eq!(
+            watcher.watch_count(),
+            3,
+            "expected base + moved + nested to be watched"
+        );
+
+        // Drive `translate` directly with the base's real watch descriptor:
+        // `inotify::WatchDescriptor` cannot be constructed outside the crate's
+        // watcher, and a no-cookie MOVED_FROM is not producible from a modern
+        // kernel's pairing semantics.
+        let wd = watcher
+            .dirs
+            .iter()
+            .find(|(_, dir)| **dir == base)
+            .expect("base watch mapping missing")
+            .0
+            .clone();
+        let event = inotify::Event::<&std::ffi::OsStr> {
+            wd,
+            mask: EventMask::MOVED_FROM,
+            cookie: 0,
+            name: Some(std::ffi::OsStr::new("moved")),
+        };
+        let mut out = Vec::new();
+        watcher.translate(event, &mut out);
+        assert!(
+            matches!(out.as_slice(), [FsEvent::Removed(p)] if *p == base.join("moved")),
+            "expected a single Removed event for the moved directory, got {out:?}"
+        );
+        assert_eq!(
+            watcher.watch_count(),
+            1,
+            "moved subtree watches must be forgotten, not leaked"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -478,7 +478,14 @@ expect "search finds the marker file" 0 \
 expect "a no-match search exits 0" 0 -- as_smoke /usr/bin/omavry search zzzz-no-such-file-zzzz
 
 # The JSON contract must hold for empty results too: total == 0, no results.
-nomatch_json="$(as_smoke /usr/bin/omavry search --json zzzz-no-such-file-zzzz)"
+# The capture must not die under `set -e`: a failure here (a panic exit 101)
+# would otherwise kill the whole run silently, with the diagnostic swallowed
+# by this capture.
+nomatch_rc=0
+nomatch_json="$(as_smoke /usr/bin/omavry search --json zzzz-no-such-file-zzzz)" || nomatch_rc=$?
+if [[ $nomatch_rc -ne 0 ]]; then
+  fail "search --json for a no-match query exits 0 (rc=$nomatch_rc)"
+fi
 if command -v python3 >/dev/null 2>&1; then
   if printf '%s' "$nomatch_json" | python3 -c '
 import json, sys
@@ -496,7 +503,10 @@ fi
 
 # Piping into `head` closes the pipe early; the CLI must exit 0 quietly like
 # standard Unix tools, not panic with "failed printing to stdout: Broken pipe".
-pipe_out="$(as_smoke sh -c 'set -o pipefail; /usr/bin/omavry search omavrything-pipe 2>&1 | head -1')"; pipe_rc=$?
+# Same errexit guard as above: any failure must surface as a reported check
+# with its captured output, never as a silent script death.
+pipe_rc=0
+pipe_out="$(as_smoke sh -c 'set -o pipefail; /usr/bin/omavry search omavrything-pipe 2>&1 | head -1')" || pipe_rc=$?
 if [[ $pipe_rc -eq 0 ]] && ! grep -q "panicked" <<<"$pipe_out"; then
   ok "search piped into head exits 0 without a broken-pipe panic"
 else
@@ -504,7 +514,12 @@ else
   printf '%s\n' "$pipe_out" | sed 's/^/       /' >&2
 fi
 
-json_out="$(as_smoke /usr/bin/omavry search --json omavrything-smoke-marker)"
+json_rc=0
+json_out="$(as_smoke /usr/bin/omavry search --json omavrything-smoke-marker)" || json_rc=$?
+if [[ $json_rc -ne 0 ]]; then
+  fail "search --json for the marker query exits 0 (rc=$json_rc)"
+  printf '%s\n' "$json_out" | sed 's/^/       /' >&2
+fi
 if command -v python3 >/dev/null 2>&1; then
   if printf '%s' "$json_out" | python3 -c '
 import json, sys

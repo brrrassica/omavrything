@@ -885,6 +885,13 @@ pub fn run_hotplug_monitor(
 
         // Mount and index a remembered partition that appeared.
         for part in omavrything_ntfs::list_ntfs_partitions() {
+            // The runtime gate also binds the hotplug path: after
+            // `SetConfig("ntfs", "false")` (which deliberately unmounts
+            // nothing), a remembered partition that (re)appears must not be
+            // re-indexed behind the user's back (issue 164).
+            if !config.ntfs() {
+                continue;
+            }
             let Some(mount_point) = existing_mount_point(&part.device) else {
                 continue;
             };

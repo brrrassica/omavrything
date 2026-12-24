@@ -36,29 +36,34 @@ if [[ -z "$version" ]]; then
   exit 1
 fi
 
-arch="$(uname -m)"
-name="omavrything-${version}-${arch}"
 dist="$here/dist"
-archive="$dist/$name.zip"
 pinned="$here/scripts/daemon-checksums.txt"
 
-if [[ ! -f "$archive" ]]; then
-  echo "error: $archive does not exist" >&2
-  echo "       run scripts/package-release.sh first" >&2
-  exit 2
-fi
 if [[ ! -f "$pinned" ]]; then
   echo "error: $pinned is missing from the tree" >&2
   exit 1
 fi
 
-# The three artifacts that must be pinned. The archive entry cannot live inside
-# the archive (it would be circular), but it must be in the committed file.
-artifacts=(
-  "$name/bin/omavrythingd"
-  "$name/bin/omavry"
-  "$name.zip"
-)
+# The artifacts that must be pinned and verified: every
+# omavrything-<version>-* entry the pin file carries (the host archive and any
+# cross-built ones, e.g. aarch64 from #169), each archive plus its two
+# binaries. Derived from the pin file rather than from `uname -m`, so a single
+# run verifies everything the release publishes, and re-verifying an older
+# release still checks exactly that release's artifacts.
+# Escape dots for the awk regex without backslash escapes: awk -v would
+# interpret `\.` (warning) as a plain `.`; `[.]` is a literal dot either way.
+version_re="${version//./[.]}"
+artifacts=()
+while IFS= read -r art; do
+  [[ -n "$art" ]] && artifacts+=("$art")
+done < <(awk -v re="^omavrything-${version_re}(-[^/]*)?(/bin/(omavrythingd|omavry)|[.]zip)\$" \
+  '$1 ~ /^[0-9a-f]{64}$/ && $2 ~ re { print $2 }' "$pinned" | sort -u)
+
+if [[ "${#artifacts[@]}" -eq 0 ]]; then
+  echo "error: scripts/daemon-checksums.txt pins nothing for version $version" >&2
+  echo "       the version-bump PR must pin the release before tagging" >&2
+  exit 2
+fi
 
 # Look a digest up in the committed pin file.
 lookup_pin() {
@@ -83,6 +88,13 @@ for artifact in "${artifacts[@]}"; do
     fail=1
     continue
   fi
+  if [[ ! -f "$dist/$artifact" ]]; then
+    echo "FAIL  $artifact" >&2
+    echo "      not built: dist/$artifact is missing" >&2
+    echo "      run scripts/package-release.sh for that architecture first" >&2
+    fail=1
+    continue
+  fi
   actual="$(built_digest "$artifact")"
   if [[ "$actual" != "$expected" ]]; then
     echo "FAIL  $artifact" >&2
@@ -101,7 +113,7 @@ The committed pin does not describe this build. Nothing may be tagged or
 published until it does.
 
 The digests above are what the current tree produces. Re-pin by replacing the
-three ${version} lines in scripts/daemon-checksums.txt with the 'built' values
+${version} lines in scripts/daemon-checksums.txt with the 'built' values
 and committing that in the release PR, then re-run this check.
 
 Do NOT edit the pin after tagging and do NOT re-point an existing tag: that is

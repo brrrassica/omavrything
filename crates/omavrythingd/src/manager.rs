@@ -10,7 +10,7 @@
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
@@ -29,6 +29,15 @@ use crate::SNAPSHOT_LOCK;
 /// stays bounded under heavy filesystem churn.
 const DELTA_FOLD_THRESHOLD: usize = 50_000;
 
+/// How many watch events one state write lock covers in
+/// [`IndexManager::apply_events`].
+///
+/// A sync wave drains thousands of events; taking the lock once per event
+/// makes a queued search race every handoff, while taking it once for the
+/// whole batch would hold it across hundreds. A sub-batch bounds the hold
+/// (64 cheap mutations) while cutting the handoffs ~64x (issue 154).
+const EVENT_SUB_BATCH: usize = 64;
+
 /// The resident index state.
 enum State {
     /// The owned index is resident and mutable. Boxed so the enum stays small
@@ -40,7 +49,7 @@ enum State {
     /// parse at eviction time. `IndexImage::from_bytes` verifies an FNV-1a
     /// checksum over the whole snapshot body, so re-parsing per call would
     /// let an event (or an unauthenticated local caller) force repeated
-    /// O(snapshot) hashing; with the layout cached, `apply_event`'s evicted
+    /// O(snapshot) hashing; with the layout cached, `apply_events`' evicted
     /// branch uses `image_from_sections`, which borrows the arenas from the
     /// mapping with no copy and no re-hash, and `GetStatus`/`ListRoots`
     /// read the `roots`/`len` caches and stay O(1). The mmap is never
@@ -82,6 +91,11 @@ pub struct IndexManager {
     /// checks this counter: if it moved, the encoded bytes are stale and the
     /// eviction is discarded (issue 117).
     mutations: AtomicU64,
+    /// Queries currently between their read-lock attempt and its release.
+    /// The mutation path defers compaction while this is non-zero (issue 154):
+    /// compaction is a threshold-gated optimization, so skipping it while a
+    /// search is queued keeps the lock cheap to acquire for that search.
+    searches_in_flight: AtomicUsize,
     start: Instant,
 }
 
@@ -100,6 +114,7 @@ impl IndexManager {
             loading: AtomicBool::new(false),
             materializing: AtomicBool::new(false),
             mutations: AtomicU64::new(0),
+            searches_in_flight: AtomicUsize::new(0),
             start: Instant::now(),
         }
     }
@@ -152,12 +167,19 @@ impl IndexManager {
     /// is then served from the owned index at full speed.
     pub fn search(&self, query: &str, limit: usize, offset: usize) -> (SearchOutcome, bool) {
         self.touch();
+        // Counted before the read-lock attempt so the mutation path sees a
+        // search that is still *waiting* for the lock, not just one already
+        // holding it (issue 154).
+        self.searches_in_flight.fetch_add(1, Ordering::Relaxed);
         let loading = self.is_loading();
         let state = self.state.read().unwrap_or_else(|e| e.into_inner());
-        match &*state {
+        let outcome = match &*state {
             State::Owned(index) => (index.search(query, limit, offset), loading),
             State::Image { .. } => (SearchOutcome::default(), true),
-        }
+        };
+        drop(state);
+        self.searches_in_flight.fetch_sub(1, Ordering::Relaxed);
+        outcome
     }
 
     /// If the index is evicted, start a background materialization and return
@@ -205,53 +227,81 @@ impl IndexManager {
     /// falls. While evicted, events accumulate in the delta (folded
     /// back when it grows past [`DELTA_FOLD_THRESHOLD`]), so eviction under
     /// churn is safe.
-    pub fn apply_event(&self, event: &FsEvent, config: &ScanConfig) -> bool {
+    ///
+    /// Apply a drained watch batch. Events are applied in sub-batches of
+    /// [`EVENT_SUB_BATCH`] under one state write lock each (issue 154).
+    /// Taking the lock per event makes a search queued during a sync wave
+    /// race every handoff; taking it once for the whole batch would hold it
+    /// across hundreds of events. Each sub-batch is dispatched on the state
+    /// *as of the lock*, so a batch straddling an eviction or fold is handled
+    /// exactly as the per-event path would.
+    pub fn apply_events(&self, events: &[FsEvent], config: &ScanConfig) -> bool {
+        let mut changed = false;
+        for chunk in events.chunks(EVENT_SUB_BATCH) {
+            changed |= self.apply_events_locked(chunk, config);
+        }
+        changed
+    }
+
+    /// Apply events under one state write lock. See [`Self::apply_events`].
+    fn apply_events_locked(&self, events: &[FsEvent], config: &ScanConfig) -> bool {
         let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-        let (changed, fold) = match &mut *state {
-            State::Owned(index) => {
-                let changed = live::apply(index, event, config);
-                // The arenas are append-only, so sustained create/remove churn
-                // leaves tombstones behind. Compact once they dominate, so the
-                // owned index stays bounded even when snapshots are disabled
-                // (the same retention bug the evicted delta had).
-                index.compact_if_needed();
-                // The index changed; a concurrent eviction's encoded bytes are
-                // stale after this point.
-                self.mutations.fetch_add(1, Ordering::Relaxed);
-                (changed, false)
-            }
-            State::Image {
-                mmap,
-                by_path,
-                subtree,
-                sections,
-                ..
-            } => {
-                // Reuse the layout validated at eviction: borrowing the arenas
-                // from the mapping is O(1) and does not re-hash the snapshot per
-                // event (issue 55).
-                let Ok(view) = sections.view(&mmap[..]) else {
-                    return false;
-                };
-                let changed = {
-                    let mut delta = self.delta.write().unwrap_or_else(|e| e.into_inner());
-                    live::apply_delta_with_subtree(
-                        &mut delta,
-                        by_path,
-                        subtree,
-                        view.records(),
-                        view.paths(),
-                        event,
-                        config,
-                    )
-                };
-                let fold = self.delta.read().unwrap_or_else(|e| e.into_inner()).len()
-                    >= DELTA_FOLD_THRESHOLD;
-                (changed, fold)
-            }
-        };
+        let mut changed = false;
         // Fold the delta into the owned index when it grows past the threshold,
         // so it stays bounded under heavy churn. The idle timer evicts again.
+        // Checked once per sub-batch: the delta may exceed the threshold by up
+        // to the sub-batch size first, which is bounded and harmless.
+        let mut fold = false;
+        for event in events {
+            match &mut *state {
+                State::Owned(index) => {
+                    changed |= live::apply(index, event, config);
+                    // The arenas are append-only, so sustained create/remove
+                    // churn leaves tombstones behind. Compact once they
+                    // dominate, so the owned index stays bounded even when
+                    // snapshots are disabled (the same retention bug the
+                    // evicted delta had) — but not while a search is queued
+                    // behind this very lock (issue 154): compaction is
+                    // threshold-gated, so deferring it to the next sub-batch
+                    // or the next save is safe.
+                    if self.searches_in_flight.load(Ordering::Relaxed) == 0 {
+                        index.compact_if_needed();
+                    }
+                    // The index changed; a concurrent eviction's encoded bytes
+                    // are stale after this point.
+                    self.mutations.fetch_add(1, Ordering::Relaxed);
+                }
+                State::Image {
+                    mmap,
+                    by_path,
+                    subtree,
+                    sections,
+                    ..
+                } => {
+                    // Reuse the layout validated at eviction: borrowing the arenas
+                    // from the mapping is O(1) and does not re-hash the snapshot per
+                    // event (issue 55).
+                    let Ok(view) = sections.view(&mmap[..]) else {
+                        continue;
+                    };
+                    let delta_changed = {
+                        let mut delta = self.delta.write().unwrap_or_else(|e| e.into_inner());
+                        live::apply_delta_with_subtree(
+                            &mut delta,
+                            by_path,
+                            subtree,
+                            view.records(),
+                            view.paths(),
+                            event,
+                            config,
+                        )
+                    };
+                    changed |= delta_changed;
+                    fold |= self.delta.read().unwrap_or_else(|e| e.into_inner()).len()
+                        >= DELTA_FOLD_THRESHOLD;
+                }
+            }
+        }
         if fold {
             let owned = self.materialize(&state);
             *state = State::Owned(Box::new(owned));
@@ -732,7 +782,10 @@ mod tests {
 
         // A live update while evicted goes to the delta.
         let config = ScanConfig::with_roots(vec![PathBuf::from("/")]);
-        manager.apply_event(&FsEvent::Removed(PathBuf::from("/home/notes.md")), &config);
+        manager.apply_events(
+            &[FsEvent::Removed(PathBuf::from("/home/notes.md"))],
+            &config,
+        );
 
         // An evicted query reports `loading`; the delta is folded on
         // materialization, not scanned here.
@@ -765,15 +818,15 @@ mod tests {
         let config = ScanConfig::with_roots(vec![PathBuf::from("/")]);
 
         // An ignored event (the path does not exist).
-        assert!(!manager.apply_event(
-            &FsEvent::Modified(PathBuf::from("/home/does-not-exist")),
+        assert!(!manager.apply_events(
+            &[FsEvent::Modified(PathBuf::from("/home/does-not-exist"))],
             &config
         ));
 
         // A real change.
         let file = dir.join("real.txt");
         std::fs::write(&file, b"contents").unwrap();
-        assert!(manager.apply_event(&FsEvent::Created(file), &config));
+        assert!(manager.apply_events(&[FsEvent::Created(file)], &config));
 
         assert_eq!(
             manager.last_activity.load(Ordering::Relaxed),
@@ -839,9 +892,9 @@ mod tests {
             // Create the file so `symlink_metadata` succeeds, then process the
             // event and remove it again.
             std::fs::write(&file, b"x").unwrap();
-            manager.apply_event(&FsEvent::Created(file.clone()), &config);
+            manager.apply_events(&[FsEvent::Created(file.clone())], &config);
             std::fs::remove_file(&file).unwrap();
-            manager.apply_event(&FsEvent::Removed(file.clone()), &config);
+            manager.apply_events(&[FsEvent::Removed(file.clone())], &config);
 
             // The logical delta stays empty after each complete cycle...
             assert!(
@@ -951,7 +1004,10 @@ mod tests {
         // The O(1) evicted event path must drop the corrupt record, not panic
         // while rebuilding its full path (issue 136).
         let config = ScanConfig::with_roots(vec![PathBuf::from("/")]);
-        manager.apply_event(&FsEvent::Removed(PathBuf::from("/home/notes.md")), &config);
+        manager.apply_events(
+            &[FsEvent::Removed(PathBuf::from("/home/notes.md"))],
+            &config,
+        );
         assert!(
             manager.is_evicted(),
             "a dropped corrupt event leaves the image"
@@ -982,7 +1038,10 @@ mod tests {
 
         // A mutation lands after the encode.
         let config = ScanConfig::with_roots(vec![PathBuf::from("/")]);
-        assert!(manager.apply_event(&FsEvent::Removed(PathBuf::from("/home/notes.md")), &config));
+        assert!(manager.apply_events(
+            &[FsEvent::Removed(PathBuf::from("/home/notes.md"))],
+            &config
+        ));
 
         assert!(
             !manager
@@ -1005,6 +1064,99 @@ mod tests {
                 .unwrap()
         );
         assert!(snapshot::load(&snap).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_events_matches_per_event_application() {
+        // A batch containing creates and a removal must end in the same state
+        // as applying the events one by one (issue 154).
+        let dir = temp_dir("batch-per-event");
+        let config = ScanConfig::with_roots(vec![PathBuf::from("/")]);
+        let alpha = dir.join("alpha.txt");
+        let beta = dir.join("beta.txt");
+        std::fs::write(&alpha, b"alpha").unwrap();
+        std::fs::write(&beta, b"beta").unwrap();
+        let batch = vec![
+            FsEvent::Created(alpha),
+            FsEvent::Created(beta),
+            FsEvent::Removed(PathBuf::from("/home/notes.md")),
+        ];
+
+        let mut one_by_one = sample();
+        for event in &batch {
+            live::apply(&mut one_by_one, event, &config);
+        }
+
+        let manager = IndexManager::new(sample(), Vec::new(), None);
+        assert!(manager.apply_events(&batch, &config));
+
+        // Same live set either way: the removed record is gone, the created
+        // ones are searchable, and the counts agree.
+        assert_eq!(manager.len(), one_by_one.len());
+        let (hits_one, _) = IndexManager::new(one_by_one, Vec::new(), None).search("alpha", 10, 0);
+        let (hits_batch, _) = manager.search("alpha", 10, 0);
+        assert_eq!(hits_one.hits.len(), 1);
+        assert_eq!(hits_batch.hits.len(), hits_one.hits.len());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_events_straddling_an_eviction_lands_in_the_delta() {
+        // A sub-batch boundary mid-batch, or an eviction racing the batch,
+        // must not lose events: while evicted, they go to the delta and are
+        // folded back on materialization.
+        let dir = temp_dir("batch-evicted");
+        let snap = dir.join("index.snapshot");
+        let manager = IndexManager::new(sample(), Vec::new(), Some(snap.clone()));
+        manager.evict();
+        assert!(manager.is_evicted());
+
+        let config = ScanConfig::with_roots(vec![PathBuf::from("/")]);
+        let gamma = dir.join("gamma.txt");
+        std::fs::write(&gamma, b"gamma").unwrap();
+        let batch = vec![
+            FsEvent::Created(gamma),
+            FsEvent::Created(PathBuf::from("/home/never-created.txt")),
+            FsEvent::Removed(PathBuf::from("/home/report.pdf")),
+        ];
+        assert!(manager.apply_events(&batch, &config));
+
+        // Materialize synchronously and check every event landed: the created
+        // record is searchable, the nonexistent create was a no-op, and the
+        // removal is gone.
+        manager.with_index_mut(|_| {});
+        let (outcome, loading) = manager.search("gamma", 10, 0);
+        assert!(!loading);
+        assert_eq!(outcome.hits.len(), 1);
+        assert!(manager.search("report", 10, 0).0.hits.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn searches_in_flight_returns_to_zero_and_events_still_apply() {
+        // The in-flight counter must not leak (it gates compaction deferral,
+        // issue 154), and events must apply while a search is counted.
+        let dir = temp_dir("in-flight");
+        let manager = IndexManager::new(sample(), Vec::new(), None);
+        assert_eq!(manager.searches_in_flight.load(Ordering::Relaxed), 0);
+
+        let (outcome, _) = manager.search("report", 10, 0);
+        assert_eq!(outcome.hits.len(), 1);
+        assert_eq!(manager.searches_in_flight.load(Ordering::Relaxed), 0);
+
+        // While a search is counted, events still apply; compaction is merely
+        // deferred to the next save or sub-batch.
+        let config = ScanConfig::with_roots(vec![PathBuf::from("/")]);
+        let file = dir.join("eps.txt");
+        std::fs::write(&file, b"eps").unwrap();
+        manager.searches_in_flight.store(1, Ordering::Relaxed);
+        assert!(manager.apply_events(&[FsEvent::Created(file)], &config));
+        assert_eq!(manager.search("eps", 10, 0).0.hits.len(), 1);
+        manager.searches_in_flight.store(0, Ordering::Relaxed);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -9,11 +9,18 @@
 #   docs/           user documentation
 #   README.md, LICENSE
 #
-# Usage: scripts/package-release.sh [--no-build] [version]
+# Usage: scripts/package-release.sh [--no-build] [--target <triple>] [version]
 # The version defaults to the workspace version in Cargo.toml. The archive is
 # what the GitHub release workflow uploads; running it locally verifies the
 # release can be assembled before a tag is pushed. --no-build reuses the
 # existing bin/ binaries instead of rebuilding.
+#
+# --target cross-compiles for that target (scripts/build.sh --target) and
+# packages dist/omavrything-<version>-<arch>.zip for it, staging the binaries
+# from bin/<arch>/. The host archive is untouched. dist/daemon-checksums.txt
+# ACCUMULATES across runs of this script in the same dist/ directory: each run
+# only rewrites its own version+arch entries, so building the host archive and
+# then an aarch64 archive leaves pins for both in the generated file.
 set -euo pipefail
 # A fixed umask keeps the staged directory/file modes identical across runs, so
 # the modes recorded in the archive do not depend on the builder's environment.
@@ -24,10 +31,12 @@ cd "$here"
 
 build=1
 version=""
-for arg in "$@"; do
-  case "$arg" in
-    --no-build) build=0 ;;
-    *) version="$arg" ;;
+target=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --no-build) build=0; shift ;;
+    --target) target="$2"; shift 2 ;;
+    *) version="$1"; shift ;;
   esac
 done
 if [[ -z "$version" ]]; then
@@ -38,7 +47,18 @@ if [[ -z "$version" ]]; then
   exit 1
 fi
 
-arch="$(uname -m)"
+# The archive architecture name. Host builds use the machine's own arch; a
+# --target build maps the triple to the short name used in the asset
+# (aarch64-unknown-linux-gnu -> aarch64), matching what fetch-daemon.sh looks
+# up via `uname -m` on the target machine.
+if [[ -n "$target" ]]; then
+  case "$target" in
+    aarch64-unknown-linux-gnu) arch=aarch64 ;;
+    *) echo "error: no arch mapping for target '$target'" >&2; exit 2 ;;
+  esac
+else
+  arch="$(uname -m)"
+fi
 name="omavrything-${version}-${arch}"
 dist="$here/dist"
 stage="$dist/$name"
@@ -49,15 +69,27 @@ echo "Packaging $name"
 # Build the release binaries into bin/. --no-build reuses the existing bin/
 # binaries instead of rebuilding.
 if [[ "$build" == 1 ]]; then
-  "$here/scripts/build.sh"
+  if [[ -n "$target" ]]; then
+    "$here/scripts/build.sh" --target "$target"
+  else
+    "$here/scripts/build.sh"
+  fi
 fi
 
 rm -rf "$stage"
 mkdir -p "$stage"/{bin,data,shell,scripts,docs}
 
+# Cross builds stage the binaries from bin/<arch>/ (build.sh --target output);
+# host builds from bin/. Everything else is arch-independent tree content.
+if [[ -n "$target" ]]; then
+  bindir="$here/bin/$arch"
+else
+  bindir="$here/bin"
+fi
+
 # Executables, read from bin/ (the canonical release binary path).
-install -m755 "$here/bin/omavrythingd" "$stage/bin/omavrythingd"
-install -m755 "$here/bin/omavry" "$stage/bin/omavry"
+install -m755 "$bindir/omavrythingd" "$stage/bin/omavrythingd"
+install -m755 "$bindir/omavry" "$stage/bin/omavry"
 
 # The pinned digests for this release, written to dist/daemon-checksums.txt.
 # The per-binary digests are computed from the staged binaries (they do not
@@ -69,10 +101,39 @@ install -m755 "$here/bin/omavry" "$stage/bin/omavry"
 checksums="$dist/daemon-checksums.txt"
 base_checksums="$here/scripts/daemon-checksums.txt"
 [[ -f "$base_checksums" ]] || : > "$base_checksums"
-# Start from the committed file (keeping its header comments and other
-# releases' entries), dropping any stale entries for this version+arch.
-grep -v -E "^[0-9a-f]{64}[[:space:]]+${name}(/bin/(omavrythingd|omavry)|\.zip)$" \
-  "$base_checksums" > "$checksums" || true
+# The generated file has two consumers with different needs: the copy staged
+# INTO the archive (per-binary pins for the current version), and the outer
+# dist/daemon-checksums.txt that checksums-add.sh merges (which must also
+# carry the other arch's freshly built entries, including its zip digest, so
+# one release pins every artifact).
+#
+# Start from the committed file with EVERY entry of the CURRENT version
+# dropped — all arches, binaries and zip:
+#   * the other arch's committed ZIP digest must never land inside this
+#     archive: each archive containing the other's committed digest is a
+#     cross-reference that can never converge (gate #2: aarch64.zip pinned
+#     d089faa…, built f39166ae…),
+#   * older releases' pins must survive so the committed file stays a
+#     superset,
+#   * no current-version pin may appear twice.
+# A previous run of this script in the same dist/ directory (the host
+# archive built before this --target run) contributes exactly its
+# CURRENT-version entries for OTHER arches — its fresh binary pins and its
+# archive digest. Its older-release lines are already in the base, and its
+# own-arch entries are regenerated below, so both are excluded; taking the
+# base as the single source of older lines also keeps every line exactly
+# once (a plain union would duplicate them, and the duplication would leak
+# into the archive bytes).
+# Read the previous generated file into a temp first: writing $checksums and
+# reading it in the same pipeline would truncate before the read.
+prev_tmp="$(mktemp "$dist/.daemon-checksums-prev.XXXXXX")"
+trap 'rm -f "$prev_tmp"' EXIT
+cp "$checksums" "$prev_tmp" 2>/dev/null || : > "$prev_tmp"
+current_re="^[0-9a-f]{64}[[:space:]]+omavrything-${version//./[.]}(-[^/]*)?(/bin/(omavrythingd|omavry)|\.zip)$"
+grep -v -E "$current_re" "$base_checksums" > "$checksums" || true
+grep -E "$current_re" "$prev_tmp" \
+  | grep -v -E "^[0-9a-f]{64}[[:space:]]+${name}(/bin/(omavrythingd|omavry)|\.zip)$" \
+  >> "$checksums" || true
 for bin in omavrythingd omavry; do
   printf '%s  %s\n' \
     "$(sha256sum "$stage/bin/$bin" | awk '{print $1}')" \

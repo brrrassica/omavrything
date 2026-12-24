@@ -169,7 +169,14 @@ pub fn parse_record(bytes: &[u8], number: u64) -> Option<MftRecord> {
                 continue;
             }
             if non_resident {
-                if off + 0x38 <= end {
+                // The header fields are only read inside the attribute's
+                // declared extent: `alen >= 0x38` guarantees `data_size`
+                // (+0x30) and `run_off` (+0x20) sit within the attribute, so a
+                // malformed short attribute inside a record with slack cannot
+                // make the parsed size/runs depend on adjacent record bytes
+                // (issue 166). The resident path has the analogous
+                // `voff + vlen > alen` bound in `resident_value`.
+                if alen >= 0x38 && off + 0x38 <= end {
                     data_size =
                         u64::from_le_bytes(bytes[off + 0x30..off + 0x38].try_into().unwrap());
                     let run_off =
@@ -397,6 +404,31 @@ mod tests {
         assert_eq!(f.real_size, 1234);
         assert_eq!(f.mtime, 1_700_000_000);
         assert!(!f.is_dir);
+    }
+
+    #[test]
+    fn a_short_non_resident_data_attribute_does_not_read_adjacent_bytes() {
+        // Regression (issue 166): a non-resident `$DATA` attribute declaring
+        // `alen = 0x10` used to pass the `off + 0x38 <= end` check whenever the
+        // record had slack after it, so `data_size` (+0x30) was read from
+        // out-of-attribute bytes an attacker controls. The header reads must be
+        // bounded by the attribute length, like the resident path is.
+        let mut rec = vec![0u8; 0x80];
+        rec[0..4].copy_from_slice(b"FILE");
+        rec[0x14..0x16].copy_from_slice(&0x38u16.to_le_bytes()); // attrs_off
+        rec[0x18..0x1C].copy_from_slice(&0x80u32.to_le_bytes()); // used == len
+        rec[0x38..0x3C].copy_from_slice(&ATTR_DATA.to_le_bytes());
+        rec[0x3C..0x40].copy_from_slice(&0x10u32.to_le_bytes()); // alen: header-only
+        rec[0x40] = 1; // non-resident
+        // Slack "adjacent record data" past the attribute (which ends at
+        // 0x48): a distinctive data_size at +0x30 and a run offset at +0x20.
+        rec[0x68..0x70].copy_from_slice(&0x7777u64.to_le_bytes());
+        rec[0x58..0x5A].copy_from_slice(&0x40u16.to_le_bytes());
+        rec[0x48..0x4C].copy_from_slice(&ATTR_END.to_le_bytes());
+
+        let parsed = parse_record(&rec, 1).expect("record parses");
+        assert_eq!(parsed.data_size, 0, "data_size read past the attribute");
+        assert!(parsed.data_runs.is_empty());
     }
 
     #[test]
