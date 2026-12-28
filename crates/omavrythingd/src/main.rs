@@ -898,6 +898,16 @@ fn run_watcher(
                 if batch.is_empty() {
                     continue;
                 }
+                // A queue overflow means the kernel dropped events (issue
+                // 189): no incremental replay can recover them, so reconcile
+                // with a full rescan of the roots now instead of waiting for
+                // the next idle-rescan window to serve stale or ghost
+                // records in the meantime.
+                if batch.iter().any(|e| matches!(e, FsEvent::Overflow)) {
+                    warn!("inotify queue overflow; rescanning the roots");
+                    rescan_roots(&index, &config, &events);
+                    continue;
+                }
                 let scan = config.scan();
                 // Apply the batch in bounded sub-batches under one write lock
                 // each, so a sync wave cannot monopolize the lock against
@@ -931,6 +941,69 @@ fn run_watcher(
     }
 }
 
+/// Rescan all indexed roots now and reconcile the index.
+///
+/// This is the idle scheduler's reconciliation path, shared with the watcher's
+/// inotify queue-overflow recovery (issue 189): a rescan tombstones stale
+/// records and re-adds missing ones, so it repairs whatever the dropped events
+/// would have applied incrementally.
+fn rescan_roots(
+    index: &Arc<IndexManager>,
+    config: &Arc<SharedConfig>,
+    events: &UnboundedSender<IndexEvent>,
+) {
+    let _ = events.send(IndexEvent::ScanProgress {
+        phase: "start".into(),
+        entries: 0,
+        errors: 0,
+    });
+    config.set_scanning(true);
+    let scan = config.scan();
+    // A3: the walk stops promptly on shutdown or when a newer rescan
+    // supersedes this one.
+    let cancel = ScanCancel::new(config.generation_cell(), config.shutdown_cell());
+    // Walk the filesystem outside the lock, then reconcile under it.
+    // This keeps searches unblocked during the traversal without cloning
+    // the whole index (which doubled peak memory).
+    let plan = plan_rescan_cancellable(&scan, Some(&cancel));
+    let cancelled = cancel.cancelled();
+    let (report, entries) = if cancelled {
+        warn!("rescan superseded or shutting down; discarding the partial plan");
+        (ScanReport::default(), index.len() as u64)
+    } else {
+        index.with_index_mut(|idx| {
+            let report = apply_rescan(idx, plan);
+            // A rescan tombstones stale records and appends the new
+            // entries; drop the tombstones once they dominate, then
+            // reclaim the doubled capacity (rc6 RSS spike).
+            idx.compact_if_needed();
+            idx.shrink();
+            (report, idx.len() as u64)
+        })
+    };
+    config.set_scanning(false);
+    config.set_last_scan_errors(report.errors, report.error_paths.clone());
+    trim_heap();
+    if !report.error_paths.is_empty() {
+        warn!(
+            paths = ?report.error_paths,
+            "rescan: directories could not be read"
+        );
+    }
+    info!(
+        added = %report.entries,
+        stale = %report.skipped,
+        unreadable = %report.errors,
+        "rescan complete"
+    );
+    let _ = events.send(IndexEvent::ScanProgress {
+        phase: "done".into(),
+        entries,
+        errors: report.errors as u64,
+    });
+    let _ = events.send(IndexEvent::Changed { entries });
+}
+
 /// Periodically rescan the roots when the system is idle.
 fn run_scheduler(
     index: Arc<IndexManager>,
@@ -962,56 +1035,7 @@ fn run_scheduler(
         let idle = monitor.is_idle() && login1_idle;
         if scheduler.should_rescan(Instant::now(), idle) {
             info!("idle: rescanning roots");
-            let _ = events.send(IndexEvent::ScanProgress {
-                phase: "start".into(),
-                entries: 0,
-                errors: 0,
-            });
-            config.set_scanning(true);
-            let scan = config.scan();
-            // A3: the walk stops promptly on shutdown or when a newer rescan
-            // supersedes this one.
-            let cancel = ScanCancel::new(config.generation_cell(), config.shutdown_cell());
-            // Walk the filesystem outside the lock, then reconcile under it.
-            // This keeps searches unblocked during the traversal without cloning
-            // the whole index (which doubled peak memory).
-            let plan = plan_rescan_cancellable(&scan, Some(&cancel));
-            let cancelled = cancel.cancelled();
-            let (report, entries) = if cancelled {
-                warn!("rescan superseded or shutting down; discarding the partial plan");
-                (ScanReport::default(), index.len() as u64)
-            } else {
-                index.with_index_mut(|idx| {
-                    let report = apply_rescan(idx, plan);
-                    // A rescan tombstones stale records and appends the new
-                    // entries; drop the tombstones once they dominate, then
-                    // reclaim the doubled capacity (rc6 RSS spike).
-                    idx.compact_if_needed();
-                    idx.shrink();
-                    (report, idx.len() as u64)
-                })
-            };
-            config.set_scanning(false);
-            config.set_last_scan_errors(report.errors, report.error_paths.clone());
-            trim_heap();
-            if !report.error_paths.is_empty() {
-                warn!(
-                    paths = ?report.error_paths,
-                    "rescan: directories could not be read"
-                );
-            }
-            info!(
-                added = %report.entries,
-                stale = %report.skipped,
-                unreadable = %report.errors,
-                "rescan complete"
-            );
-            let _ = events.send(IndexEvent::ScanProgress {
-                phase: "done".into(),
-                entries,
-                errors: report.errors as u64,
-            });
-            let _ = events.send(IndexEvent::Changed { entries });
+            rescan_roots(&index, &config, &events);
         }
         // A5: targeted rescan of the subtrees that could not be watched, on
         // their own cadence, so watch-limit exhaustion does not leave those
