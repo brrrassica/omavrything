@@ -74,9 +74,14 @@ impl Term {
         if let Some(needle) = &self.ascii {
             find_ascii_ci(hay, needle)
         } else if let Some(needle) = &self.unicode {
-            String::from_utf8_lossy(hay)
-                .to_lowercase()
-                .find(needle.as_str())
+            let hay_str = String::from_utf8_lossy(hay);
+            let lower = hay_str.to_lowercase();
+            let p = lower.find(needle.as_str())?;
+            // Unicode lowercasing can change the byte length (e.g. `İ` →
+            // `i` + U+0307), so the match position in the lowercased copy is
+            // not necessarily a valid offset into the original haystack.
+            // Map it back (issue 193).
+            Some(lower_pos_to_orig(&hay_str, &lower, p).unwrap_or(p))
         } else {
             None
         }
@@ -93,9 +98,11 @@ impl Term {
         if let Some(needle) = &self.ascii {
             find_bytes(lower, needle)
         } else if let Some(needle) = &self.unicode {
-            String::from_utf8_lossy(lower)
-                .to_lowercase()
-                .find(needle.as_str())
+            let hay = String::from_utf8_lossy(lower);
+            let lowered = hay.to_lowercase();
+            let p = lowered.find(needle.as_str())?;
+            // Same position mapping as `find` (issue 193).
+            Some(lower_pos_to_orig(&hay, &lowered, p).unwrap_or(p))
         } else {
             None
         }
@@ -205,6 +212,50 @@ impl Term {
         } else {
             None
         }
+    }
+}
+
+/// Map a byte position in `lower` (the `str::to_lowercase` of `orig`) back to
+/// the corresponding byte position in `orig`.
+///
+/// Unicode lowercasing is per-character, so the alignment is rebuilt by
+/// lowering each original character and matching it against the lowercased
+/// copy. The one context-sensitive rule in `str::to_lowercase` is the Greek
+/// final sigma (Σ → ς at word end), which `char::to_lowercase` does not
+/// produce, so the walk accepts `ς` as Σ's expansion. Returns `None` when the
+/// position cannot be mapped (it falls inside a character's expansion); the
+/// caller then falls back to the lowercased coordinate.
+fn lower_pos_to_orig(orig: &str, lower: &str, pos: usize) -> Option<usize> {
+    if pos == 0 {
+        return Some(0);
+    }
+    let mut orig_off = 0usize;
+    let mut lower_off = 0usize;
+    for c in orig.chars() {
+        if lower_off >= pos {
+            break;
+        }
+        let mut exp = c.to_lowercase().to_string();
+        if !lower[lower_off..].starts_with(exp.as_str())
+            && c == 'Σ'
+            && lower[lower_off..].starts_with('ς')
+        {
+            exp = "ς".to_string();
+        }
+        if !lower[lower_off..].starts_with(exp.as_str()) {
+            return None;
+        }
+        if lower_off + exp.len() > pos {
+            // `pos` falls inside this character's expansion.
+            return None;
+        }
+        lower_off += exp.len();
+        orig_off += c.len_utf8();
+    }
+    if lower_off == pos {
+        Some(orig_off)
+    } else {
+        None
     }
 }
 
@@ -365,6 +416,41 @@ mod tests {
     fn unicode_term_matches_case_insensitively() {
         let t = Term::new("ÜNÏCODE");
         assert_eq!(t.find("/tmp/ünïcode.txt".as_bytes()), Some(5));
+    }
+
+    #[test]
+    fn unicode_find_position_maps_back_to_the_original_haystack() {
+        // Regression (issue 193): `İ` (U+0130, 2 bytes) lowercases to
+        // `i` + U+0307 (3 bytes), so a match position in the lowercased copy
+        // is not a valid offset into the original string. `İé.txt` matches
+        // `é` at original byte offset 2 — not at the lowercased copy's 3.
+        let t = Term::new("é");
+        assert_eq!(t.find("İé.txt".as_bytes()), Some(2));
+        assert_eq!(t.find_lower("İé.txt".as_bytes()), Some(2));
+        // Length-preserving folds keep their positions.
+        assert_eq!(t.find("aé.txt".as_bytes()), Some(1));
+        assert_eq!(t.find("zzé.txt".as_bytes()), Some(2));
+    }
+
+    #[test]
+    fn unicode_find_position_survives_shrinking_folds() {
+        // U+212A KELVIN SIGN (3 bytes) lowercases to `k` (1 byte): positions
+        // after it shrink by two in the lowercased copy and must map back.
+        let t = Term::new("é");
+        assert_eq!(t.find("\u{212A}é.txt".as_bytes()), Some(3));
+    }
+
+    #[test]
+    fn unicode_find_position_maps_the_final_sigma() {
+        // The one context-sensitive rule in `str::to_lowercase`: Σ → ς at
+        // word end. `char::to_lowercase` yields σ instead, so the position
+        // walk must accept ς as Σ's expansion to stay aligned with the
+        // lowercased copy it searched — here after `İ`, whose fold also
+        // changes the byte length.
+        let t = Term::new("ψ");
+        assert_eq!(t.find("İΟΣ ψ".as_bytes()), Some(7));
+        let s = Term::new("ς");
+        assert_eq!(s.find("İΟΣ x".as_bytes()), Some(4));
     }
 
     #[test]
