@@ -2100,6 +2100,9 @@ fn print_help() {
          \x20                       else $XDG_RUNTIME_DIR/omavrything.sock)\n\
            --snapshot <path>     Snapshot path (default: /var/lib/omavrything/index.snapshot as root,\n\
          \x20                       else $XDG_STATE_HOME/omavrything/index.snapshot)\n\
+           --state-config <path> Runtime state config written by SetConfig\n\
+         \x20                       (default: /var/lib/omavrything/config.toml as root,\n\
+         \x20                       else $XDG_STATE_HOME/omavrything/config.toml)\n\
            --no-snapshot         Disable snapshot persistence\n\
            --snapshot-interval <s>  Snapshot write interval in seconds (0 disables; default 300)\n\
            --evict-idle-secs <s> Idle period before the index is evicted to its\n\
