@@ -778,9 +778,6 @@ async fn run_rescan(
         return Err(err.clone());
     }
     let (added, errors) = added.unwrap();
-    // A rescan is user-driven (the control interface or a volume mount), so it
-    // counts as activity and restarts the idle-eviction timer.
-    index.touch();
     let entries = index.len() as u64;
     let _ = events.send(IndexEvent::ScanProgress {
         phase: "done".into(),

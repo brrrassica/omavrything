@@ -186,9 +186,16 @@ fi
 
 # Wait for the daemon to appear: sudo authentication and startup can take a
 # moment, so poll instead of a single fixed sleep.
+#
+# Exclude the system unit's daemon: this script deliberately leaves it running
+# (see step 2), and pgrep lists pids ascending — with the unit active since
+# boot, `head -n1` would deterministically pick the SYSTEM daemon's pid, the
+# "daemon running (pid …)" line would lie about which process was started, and
+# a --sudo run's uid verification would read the system daemon's /proc status
+# and die after the dev daemon was already started.
 daemon_pid=""
 for _ in $(seq 1 50); do
-  daemon_pid="$(pgrep -x omavrythingd | head -n1 || true)"
+  daemon_pid="$(pgrep -x omavrythingd 2>/dev/null | grep -v -x -F "${system_pid:-__none}" | head -n1 || true)"
   [[ -n "$daemon_pid" ]] && break
   sleep 0.1
 done
