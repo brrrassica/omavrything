@@ -80,8 +80,13 @@ impl Term {
             // Unicode lowercasing can change the byte length (e.g. `İ` →
             // `i` + U+0307), so the match position in the lowercased copy is
             // not necessarily a valid offset into the original haystack.
-            // Map it back (issue 193).
-            Some(lower_pos_to_orig(&hay_str, &lower, p).unwrap_or(p))
+            // Map it back (issue 193). When the mapping is impossible (the
+            // position falls inside a case-fold expansion, or non-UTF-8 bytes
+            // drifted the coordinates), fall back to a position that is at
+            // least IN RANGE for the original haystack — the value only feeds
+            // first-pos ranking (saturating at 4095), but an out-of-range
+            // coordinate is never a valid answer.
+            Some(lower_pos_to_orig(&hay_str, &lower, p).unwrap_or(p.min(hay.len())))
         } else {
             None
         }
@@ -101,8 +106,9 @@ impl Term {
             let hay = String::from_utf8_lossy(lower);
             let lowered = hay.to_lowercase();
             let p = lowered.find(needle.as_str())?;
-            // Same position mapping as `find` (issue 193).
-            Some(lower_pos_to_orig(&hay, &lowered, p).unwrap_or(p))
+            // Same position mapping as `find` (issue 193), with the same
+            // in-range fallback for an unmappable position.
+            Some(lower_pos_to_orig(&hay, &lowered, p).unwrap_or(p.min(lower.len())))
         } else {
             None
         }
