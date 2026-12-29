@@ -107,17 +107,22 @@ reads NTFS partitions from the MFT on the block device.
 
 **Nothing is sent anywhere.** The UI talks to the daemon over a local Unix socket
 (`/run/omavrything/omavrything.sock` for the system service, or
-`$XDG_RUNTIME_DIR/omavrything.sock` for a user-run daemon). There is no network
+`$XDG_RUNTIME_DIR/omavrything.sock` for a user-run daemon — falling back to
+`/tmp/omavrything.sock` when `XDG_RUNTIME_DIR` is unset). There is no network
 client and no telemetry.
 
 ## Memory
 
-The daemon keeps the index in RAM so searches are instant. An **optional,
+The daemon keeps the index in RAM so searches are instant — roughly 70 bytes
+per indexed file (≈210 MB for 3 M files; see
+[`docs/memory-optimization.md`](docs/memory-optimization.md) for the
+breakdown), bounded by the unit's `MemoryHigh=3G`. An **optional,
 experimental** idle-eviction feature can release that memory when the desktop is
 idle: it writes the index to a memory-mapped snapshot and drops the in-memory
 copy, and the next query reloads it. It is **disabled by default**
-(`evict_idle_secs = 0`); set it to a positive number of seconds to opt in. See
-[`docs/memory-optimization.md`](docs/memory-optimization.md).
+(`evict_idle_secs = 0`); set it to a positive number of seconds to opt in. On
+a memory-constrained host you can also trade search speed for RAM with
+`omavry config set candidate_index false`.
 
 ## Documentation
 
@@ -135,6 +140,8 @@ Rendered at **<https://omavrything.alatcerdas.tech>** (mirror:
 - [`docs/development.md`](docs/development.md) — build, test, and profiling.
 - [`docs/profiling.md`](docs/profiling.md) — CPU wakeups, idle cost, and rescan tuning.
 - [`docs/memory-optimization.md`](docs/memory-optimization.md) — memory model.
+- [`docs/benchmarks.md`](docs/benchmarks.md) — measured search/scan performance.
+- [`docs/arm64-ci.md`](docs/arm64-ci.md) — aarch64 builds and the ARM64 CI runner.
 - [`docs/ffi-audit.md`](docs/ffi-audit.md) — FFI and raw-device access audit.
 - [`docs/e2e-checklist.md`](docs/e2e-checklist.md) — manual release checklist.
 - [`docs/troubleshooting.md`](docs/troubleshooting.md) — common issues (socket, inotify, NTFS).

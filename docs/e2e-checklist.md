@@ -69,7 +69,12 @@ Record the result of each item as pass/fail with the date and the Omarchy versio
 - [ ] Toggling NTFS, changing the snapshot interval, the idle-eviction period,
       and the log level apply to the daemon (these prompt for authentication).
 - [ ] The detected-volume list shows each volume's status and can mount/unmount
-      a volume (polkit-gated).
+      a volume (polkit-gated). A dismissed authentication and a daemon error
+      are distinguishable in the panel's error text.
+- [ ] The "Restart daemon" row prompts once, restarts the unit, and the panel
+      recovers (socket re-probed) without the row vanishing mid-restart.
+- [ ] While the daemon is restarting (unit installed, socket down), the setup
+      row reads "Installed — daemon starting…" rather than "Not installed".
 - [ ] The changes persist across a daemon restart (state config).
 
 ## 6. Persistence and warm start

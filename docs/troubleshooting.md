@@ -143,6 +143,15 @@ converge, just not instantly. You can also reduce the watched set with
 `excludes` (for example `**/.cache/**`, `**/node_modules/**`) or disable live
 updates entirely with `--no-watch`.
 
+A separate case is kernel queue overflow (`IN_Q_OVERFLOW`: the events queue
+itself filled, even with watches available). Since 0.3.0 the daemon reacts
+with an immediate full rescan of the roots — not the next idle window — and
+re-walks the roots into the watcher afterwards, so a directory created during
+the dropped-events window is watched too. Overflow-triggered rescans back off
+(30 s cooldown) so a large sync wave cannot turn into rescan → overflow →
+rescan loops. If you see repeated "inotify queue overflow" warnings, raise
+`fs.inotify.max_user_watches` (and check for a runaway directory churner).
+
 ## NTFS partitions are not indexed
 
 **Symptom:** NTFS files never appear in results, or the log shows a permission
@@ -335,6 +344,41 @@ a process scan.
    See [`install.md`](install.md) §6. The plugin's `Service.qml` is a no-op once
    the daemon is installed, so the manual install and the plugin path do not
    conflict.
+
+## The setup completes but the daemon is still "unavailable"
+
+**Symptom:** `omarchy plugin add … --enable` shows "Search daemon
+unavailable" immediately, or the setup dialog appears and then the widget
+never becomes available.
+
+1. **Check the version you run against the published releases.** The plugin
+   fetches the daemon archive for the version in its `manifest.json` from the
+   GitHub release tagged `v<that version>`. If the plugin tree is newer than
+   the latest published release (a checkout, or a marketplace plugin updated
+   ahead of the release), the fetch 404s. Verify:
+
+   ```sh
+   grep '"version"' ~/.config/omarchy/plugins/tech.alatcerdas.omavrything/manifest.json
+   gh release list -R brrrassica/omavrything --limit 3   # or check releases in the browser
+   ```
+
+   If the versions disagree, either wait for/publish the matching release, or
+   install from a release archive directly:
+
+   ```sh
+   sudo scripts/install.sh    # from an extracted release archive
+   ```
+
+2. **Look at the setup error text.** The settings panel shows the bootstrap
+   step's stderr (not just "Setup failed") — a network failure, a digest
+   mismatch, and a refused installer all print their actual reason there.
+
+3. **Run the doctor** — it checks the socket, its mode/owner, group
+   membership, and whether the installed plugin version matches the daemon's:
+
+   ```sh
+   scripts/doctor.sh
+   ```
 
 ## The daemon will not start
 
