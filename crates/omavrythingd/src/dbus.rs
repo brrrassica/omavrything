@@ -768,7 +768,11 @@ async fn run_rescan(
     // Only the scan that is STILL the current generation owns the flag: a
     // superseded scan exiting late must not report scanning=false while the
     // newer walk is still running.
-    if config.generation_cell().load(std::sync::atomic::Ordering::Relaxed) == generation {
+    if config
+        .generation_cell()
+        .load(std::sync::atomic::Ordering::Relaxed)
+        == generation
+    {
         config.set_scanning(false);
     }
     // A rescan is user-driven (the control interface or a volume mount), so it
