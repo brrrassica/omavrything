@@ -95,27 +95,47 @@ if [[ ! -x "$here/bin/omavrythingd" ]]; then
   "$here/scripts/build.sh"
 fi
 
-# 2. Stop any running daemon. SIGTERM lets it write a snapshot and exit cleanly.
-if pgrep -x omavrythingd >/dev/null 2>&1; then
-  log "stopping running daemon"
-  pkill -x omavrythingd 2>/dev/null || true
+# 2. Stop any running dev daemon. SIGTERM lets it write a snapshot and exit
+# cleanly.
+#
+# The systemd-managed system unit's daemon is deliberately left alone:
+# `pkill -x omavrythingd` would SIGTERM it too, systemd would then restart it
+# (Restart=on-failure), and the developer would end up with a system daemon
+# they never intended to touch plus the new dev daemon — with the overlay's
+# socket probe then racing between the two. Only dev daemons (any
+# omavrythingd NOT owned by the system unit) are stopped.
+system_pid="$(systemctl show -p MainPID --value omavrythingd 2>/dev/null || true)"
+other_daemons() {
+  local pid
+  for pid in $(pgrep -x omavrythingd 2>/dev/null || true); do
+    [[ "$pid" != "$system_pid" ]] && printf '%s\n' "$pid"
+  done
+}
+if [[ -n "$(other_daemons)" ]]; then
+  log "stopping running dev daemon(s)"
+  # shellcheck disable=SC2046
+  kill $(other_daemons) 2>/dev/null || true
   for _ in $(seq 1 50); do
-    pgrep -x omavrythingd >/dev/null 2>&1 || break
+    [[ -z "$(other_daemons)" ]] && break
     sleep 0.1
   done
   # A daemon started as root (e.g. to index NTFS volumes) needs sudo to stop.
-  if pgrep -x omavrythingd >/dev/null 2>&1; then
+  if [[ -n "$(other_daemons)" ]]; then
     log "daemon is root-owned; retrying with sudo"
     ensure_sudo
-    sudo pkill -x omavrythingd || true
+    # shellcheck disable=SC2046
+    sudo kill $(other_daemons) || true
     for _ in $(seq 1 50); do
-      pgrep -x omavrythingd >/dev/null 2>&1 || break
+      [[ -z "$(other_daemons)" ]] && break
       sleep 0.1
     done
   fi
-  if pgrep -x omavrythingd >/dev/null 2>&1; then
-    die "could not stop the running daemon"
+  if [[ -n "$(other_daemons)" ]]; then
+    die "could not stop the running dev daemon(s)"
   fi
+fi
+if [[ -n "$system_pid" && "$system_pid" != "0" ]]; then
+  log "system unit omavrythingd is running (pid $system_pid); left untouched (restart it with 'sudo systemctl restart omavrythingd')"
 fi
 
 # The socket path must be inside the invoking user's runtime directory. The
@@ -212,9 +232,18 @@ plugin_dest="$plugin_home/omarchy/plugins/tech.alatcerdas.omavrything"
 if [[ -z "$plugin_dest" || "$plugin_dest" != /* ]]; then
   die "plugin destination is not absolute: $plugin_dest"
 fi
-mkdir -p "$plugin_dest/shell/omavrything"
-install -m644 manifest.json "$plugin_dest/manifest.json"
-install -m644 shell/omavrything/*.qml "$plugin_dest/shell/omavrything/"
+# Copy the plugin AS the invoking user (install.sh's as_user does the same):
+# under sudo this directory must not gain root-owned files — they would break
+# the user's next unprivileged restart and the shell's plugin updates (#125).
+if [[ "$(id -u)" == "0" && -n "${SUDO_USER:-}" && "$plugin_dest" == "$plugin_home"/* ]]; then
+  runuser -u "$SUDO_USER" -- mkdir -p "$plugin_dest/shell/omavrything"
+  runuser -u "$SUDO_USER" -- install -m644 manifest.json "$plugin_dest/manifest.json"
+  runuser -u "$SUDO_USER" -- install -m644 shell/omavrything/*.qml "$plugin_dest/shell/omavrything/"
+else
+  mkdir -p "$plugin_dest/shell/omavrything"
+  install -m644 manifest.json "$plugin_dest/manifest.json"
+  install -m644 shell/omavrything/*.qml "$plugin_dest/shell/omavrything/"
+fi
 if command -v omarchy >/dev/null 2>&1; then
   omarchy restart shell >/dev/null 2>&1 ||
     log "could not restart the shell; run 'omarchy restart shell'"
