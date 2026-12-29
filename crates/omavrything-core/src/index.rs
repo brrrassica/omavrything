@@ -4606,7 +4606,10 @@ mod tests {
         delta.insert(Path::new("/docs/other.txt"), false, false, 1, 300);
 
         let got = search_image_with_delta(image.records(), image.paths(), &delta, "readme", 20, 0);
-        assert_eq!(got.total, 1, "base record shadowed by the delta insert must not be counted");
+        assert_eq!(
+            got.total, 1,
+            "base record shadowed by the delta insert must not be counted"
+        );
         assert_eq!(got.hits.len(), 1);
         assert_eq!(got.hits[0].path, "/docs/readme.txt");
         // The served record is the delta's (the newer size), not the base's.
