@@ -4,6 +4,86 @@ Notable changes to `omavrything`. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] — 2026-12-29
+
+### Added
+
+- **aarch64 support** (#169). The release pipeline cross-compiles the workspace
+  for `aarch64-unknown-linux-gnu` on the x86_64 build server and publishes
+  `omavrything-<version>-aarch64.zip` alongside the x86_64 archive; the whole
+  cross toolchain (binutils, gcc, glibc, linux-api-headers) and the rustup
+  toolchain are version-pinned like the host toolchain so the digests
+  reproduce. `fetch-daemon.sh`/`install.sh` already select by `uname -m`, so a
+  bootstrap on an ARM host just works. CI gains a hosted `cross-check aarch64`
+  job on every push and PR, plus a native arm64 job (fmt/clippy/test/release
+  test) ready for a Raspberry Pi 4 runner, gated behind the `ARM64_RUNNER`
+  repository variable until it registers (`docs/arm64-ci.md`).
+
+- **A "Restart daemon" action in the settings menu.** Shown while the system
+  daemon's socket is the connected one; runs
+  `pkexec systemctl restart omavrythingd.service` (the polkit dialog is only
+  ever raised by this explicit click). Exit 126 is reported as
+  "Authentication dismissed"; success re-probes the socket and reloads the
+  panel, and the row holds "Restarting…" (bounded by a 20 s watchdog) until
+  the daemon is reachable again.
+
+- **Ctrl+V paste in the search input.** An explicit, bounded clipboard read
+  (`timeout 1`, 8 KiB cap, plain text only, control characters stripped) that
+  preserves the custom input's security property: no ambient clipboard
+  connection. IME composition remains unsupported by the custom field (now
+  documented as such).
+
+### Changed
+
+- Version-dependent dependency bumps from Dependabot: zbus 6.8.0 → **6.9.0**
+  (RUSTSEC-2026-0724), tokio, tracing, tracing-subscriber, libc, serde.
+  `zbus 6.9.0` also resolves the `cargo audit` failure main carried.
+
+- The settings panel applies config/volume responses in order (epoch guards),
+  surfaces the CLI's real error text for mount/unmount/config failures, and
+  rolls back an optimistic settings update the daemon rejected.
+
+- The socket probe distinguishes "installed but not reachable" ("Installed —
+  daemon starting…") from "Not installed", so a transient outage or systemd
+  restart backoff no longer invites a re-install; a successful setup now
+  re-probes the socket immediately instead of waiting for the overlay to be
+  reopened.
+
+- Inotify queue-overflow recovery (0.2.11's fix) now also re-walks the roots
+  into the watcher (a directory created during the dropped-events window is
+  indexed once and never watched otherwise), backs off 30 s between
+  overflow-triggered rescans, and joins the A3 scan-supersession protocol
+  (no two concurrent full walks; a superseded walk no longer clears the
+  scanning flag or the newer scan's error sample).
+
+### Fixed
+
+- **A path shadowed by a pending change is served exactly once** (#190).
+  Searching an evicted base image with a live delta served a path twice when
+  the delta inserted a new version of an existing path without an explicit
+  remove — the merged owned index serves it once. The image+delta search now
+  skips base records whose full path a live delta insert shadows.
+
+- The search count and the volume-probe admission slot are released on panic
+  (RAII guards): a leaked count would have permanently disabled event-path
+  compaction; a leaked probe slot would have wedged ListVolumes at Busy until
+  restart.
+
+- `omavry search` no longer prints "0 of 0 result(s)" while the index is
+  still materializing after an eviction — it now says the index is reloading
+  and exits non-zero.
+
+- Config writes persist before applying (the issue-146 rule): a failed save
+  no longer leaves the daemon behaving by a value a restart would undo.
+
+- `omavrythingd` overflow recovery, CLI, config, and ranking coordinate
+  hardening; `uninstall.sh` removes the recorded install pins (a stray copy
+  silently blocked later reinstalls after a deliberate re-pin); `doctor.sh`
+  asserts the socket mode/owner and compares plugin vs daemon versions;
+  `restart-all.sh` stops only dev daemons (never the systemd unit) and
+  copies the plugin as the invoking user under sudo;
+  `--state-config` is documented in `--help` and the man page.
+
 ## [0.2.11] — 2026-12-04
 
 ### Fixed
@@ -106,6 +186,76 @@ Notable changes to `omavrything`. The format follows
   the same gate as the `GetStatus` path-sample redaction (root, the daemon's
   uid, or a search-group member) and fail closed for everyone else, and the
   shipped D-Bus policy only allows the `omavrything` group to call them.
+
+## [0.2.10] — 2026-12-04
+
+### Fixed
+
+- **Bootstrap installs only verified binaries on the normal setup path**
+  (marketplace verification finding, 2026-12-04, medium). `bootstrap.sh`
+  preferred binaries found next to the plugin and passed `--no-verify` to the
+  privileged installer, so any executable dropped into the plugin tree would be
+  installed and run as root. The normal setup path now always fetches and
+  verifies the pinned release asset; a local build is used only with an
+  explicit `--local` developer opt-in.
+
+- **Remembered volumes are identified by their filesystem UUID, not a volatile
+  device path** (marketplace verification finding, 2026-12-04, medium).
+  Mounting through D-Bus stores `uuid=<uuid>` in the state config; at startup
+  remembered entries are resolved against a live block probe, and an entry
+  that matches nothing (device gone, or its name reused by a different drive)
+  is skipped instead of being mounted or indexed. Legacy device-path entries
+  are honored only while that exact device is currently detected, still has no
+  filesystem UUID (the only case in which a path entry was ever recorded), and
+  are then migrated to the UUID form; unmount forgets both forms.
+
+- **The D-Bus mount handlers are admission-controlled like ListVolumes**
+  (marketplace finding, 2026-12-04, same class as 2026-12-02). Mounting now
+  decides admission (`volumes::admit_mount`) before any blocking task is
+  submitted: a duplicate request for a volume already being mounted, and a
+  request beyond the small global concurrency bound, are rejected busy and
+  queue no work, instead of stacking unbounded udisks/`MFT`/rescan jobs.
+  The `blkid` probes in the mount paths (`list_ntfs_partitions`) run on the
+  blocking pool rather than directly on the few async D-Bus workers, where a
+  slow device previously wedged every method, including unauthenticated
+  `GetStatus`.
+
+- **Toggling NTFS support can no longer stack full indexing passes**
+  (marketplace finding, 2026-12-04). `set_config("ntfs")` spawned a startup
+  thread per call, each enumerating every partition and running an unbounded
+  MFT enumeration per volume; concurrent toggles now share a single pass
+  (guarded by an atomic that a panic also resets) and later toggles are
+  no-ops.
+
+- **The installer verifies and installs the same bytes** (marketplace finding,
+  2026-12-04, TOCTOU). `install.sh` hashed the binaries in the invoking user's
+  directory and then installed them as root, leaving a window in which a
+  user-level process could swap the bytes between the check and the copy. The
+  binaries are now staged into a root-owned `0700` directory and the staged
+  copies — the exact bytes that were hashed — are what gets installed.
+
+- **The plugin no longer raises the pkexec prompt on its own** (marketplace
+  finding, 2026-12-04, hardening). `Service.qml` used to run the bootstrap on
+  every shell start until the daemon was installed, so any user-level malware
+  could simply wait for the routine prompt and swap what the plugin executes
+  as root. The setup now runs only from explicit user actions: a new
+  "System daemon" row in the search overlay's settings panel (shown while the
+  daemon is unavailable) or the `setup` IPC.
+
+- **The raw MFT reader refuses images that are mostly unparseable**
+  (marketplace finding, 2026-12-04, hardening). A drive carrying a remembered
+  NTFS UUID is mounted and its MFT parsed unattended, so a crafted image can
+  reach the parser without a prompt. Enumeration now tracks the
+  fixup/parse-failure rate and aborts with an error past a majority (all-zero
+  never-used records are excluded, so sparse real volumes are unaffected),
+  and a deterministic mutation-fuzz test drives `open` + `enumerate` with
+  hundreds of corrupted images to assert the parser never panics.
+
+- **`restart-all.sh --sudo` states that it executes the local build as root**
+  (marketplace finding, 2026-12-04, accepted for the developer workflow). The
+  script prints a warning before the escalated exec; the repo tree is
+  developer-writable and a `--sudo` run deliberately executes its own build,
+  so digest verification is not applicable there.
 
 ## [0.2.9] — 2026-12-04
 
@@ -238,77 +388,7 @@ Notable changes to `omavrything`. The format follows
   developer-writable and a `--sudo` run deliberately executes its own build,
   so digest verification is not applicable there.
 
-## [0.2.10] — 2026-12-04
-
-### Fixed
-
-- **Bootstrap installs only verified binaries on the normal setup path**
-  (marketplace verification finding, 2026-12-04, medium). `bootstrap.sh`
-  preferred binaries found next to the plugin and passed `--no-verify` to the
-  privileged installer, so any executable dropped into the plugin tree would be
-  installed and run as root. The normal setup path now always fetches and
-  verifies the pinned release asset; a local build is used only with an
-  explicit `--local` developer opt-in.
-
-- **Remembered volumes are identified by their filesystem UUID, not a volatile
-  device path** (marketplace verification finding, 2026-12-04, medium).
-  Mounting through D-Bus stores `uuid=<uuid>` in the state config; at startup
-  remembered entries are resolved against a live block probe, and an entry
-  that matches nothing (device gone, or its name reused by a different drive)
-  is skipped instead of being mounted or indexed. Legacy device-path entries
-  are honored only while that exact device is currently detected, still has no
-  filesystem UUID (the only case in which a path entry was ever recorded), and
-  are then migrated to the UUID form; unmount forgets both forms.
-
-- **The D-Bus mount handlers are admission-controlled like ListVolumes**
-  (marketplace finding, 2026-12-04, same class as 2026-12-02). Mounting now
-  decides admission (`volumes::admit_mount`) before any blocking task is
-  submitted: a duplicate request for a volume already being mounted, and a
-  request beyond the small global concurrency bound, are rejected busy and
-  queue no work, instead of stacking unbounded udisks/`MFT`/rescan jobs.
-  The `blkid` probes in the mount paths (`list_ntfs_partitions`) run on the
-  blocking pool rather than directly on the few async D-Bus workers, where a
-  slow device previously wedged every method, including unauthenticated
-  `GetStatus`.
-
-- **Toggling NTFS support can no longer stack full indexing passes**
-  (marketplace finding, 2026-12-04). `set_config("ntfs")` spawned a startup
-  thread per call, each enumerating every partition and running an unbounded
-  MFT enumeration per volume; concurrent toggles now share a single pass
-  (guarded by an atomic that a panic also resets) and later toggles are
-  no-ops.
-
-- **The installer verifies and installs the same bytes** (marketplace finding,
-  2026-12-04, TOCTOU). `install.sh` hashed the binaries in the invoking user's
-  directory and then installed them as root, leaving a window in which a
-  user-level process could swap the bytes between the check and the copy. The
-  binaries are now staged into a root-owned `0700` directory and the staged
-  copies — the exact bytes that were hashed — are what gets installed.
-
-- **The plugin no longer raises the pkexec prompt on its own** (marketplace
-  finding, 2026-12-04, hardening). `Service.qml` used to run the bootstrap on
-  every shell start until the daemon was installed, so any user-level malware
-  could simply wait for the routine prompt and swap what the plugin executes
-  as root. The setup now runs only from explicit user actions: a new
-  "System daemon" row in the search overlay's settings panel (shown while the
-  daemon is unavailable) or the `setup` IPC.
-
-- **The raw MFT reader refuses images that are mostly unparseable**
-  (marketplace finding, 2026-12-04, hardening). A drive carrying a remembered
-  NTFS UUID is mounted and its MFT parsed unattended, so a crafted image can
-  reach the parser without a prompt. Enumeration now tracks the
-  fixup/parse-failure rate and aborts with an error past a majority (all-zero
-  never-used records are excluded, so sparse real volumes are unaffected),
-  and a deterministic mutation-fuzz test drives `open` + `enumerate` with
-  hundreds of corrupted images to assert the parser never panics.
-
-- **`restart-all.sh --sudo` states that it executes the local build as root**
-  (marketplace finding, 2026-12-04, accepted for the developer workflow). The
-  script prints a warning before the escalated exec; the repo tree is
-  developer-writable and a `--sudo` run deliberately executes its own build,
-  so digest verification is not applicable there.
-
-## [0.2.9] — 2026-12-04
+## [0.2.8] — 2026-11-21
 
 ### Fixed
 
@@ -330,6 +410,18 @@ Notable changes to `omavrything`. The format follows
   explicit opt-in list: being remembered authorizes re-indexing, not
   remounting. Regression test:
   `a_remembered_uuid_does_not_authorize_an_automatic_remount`.
+
+- **Non-UTF-8 path handling, traversal, and lock hardening** (issues #109,
+  #114–#127). Rescan stale paths are reconstructed from raw bytes instead of
+  lossy strings; byte-exact `remove_inner` and non-UTF-8 renames are covered
+  by regression tests end to end (including the evicted-delta and rescan
+  paths); subtree traversal is bounded against sibling-cycle seeds; the NTFS
+  boot-sector shift refuses overflow and releases connection slots on panic;
+  the state write lock is dropped during snapshot writes and eviction I/O,
+  `SNAPSHOT_LOCK` before the shutdown snapshot write, and the config lock
+  across saves (the udev monitor is recovered); `install.sh`/`uninstall.sh`
+  guard `rm -rf` against an unresolvable user home; a
+  `diagnose_snapshot` example audits snapshot child links and cycles.
 
 ## [0.2.7] — 2026-11-14
 
