@@ -709,14 +709,18 @@ async fn run_rescan(
         entries: 0,
         errors: 0,
     });
-    // A3: supersede any running scan before starting this one.
-    config.bump_scan_generation();
+    // A3: supersede any running scan before starting this one. The captured
+    // generation decides at exit whether this scan still owns the status
+    // flag and the error bookkeeping (a superseded scan exiting later must
+    // not clear `scanning` while the newer walk runs, nor wipe its error
+    // sample).
+    let generation = config.bump_scan_generation();
     config.set_scanning(true);
 
     let root = root.to_string();
     let task_index = Arc::clone(&index);
     let task_config = Arc::clone(&config);
-    let (added, errors) = tokio::task::spawn_blocking(move || {
+    let added = tokio::task::spawn_blocking(move || {
         let scan = task_config.scan();
         // A3: this walk stops promptly on shutdown or when a newer rescan
         // supersedes it.
@@ -741,17 +745,39 @@ async fn run_rescan(
             plan_rescan_cancellable(&sub, Some(&cancel))
         };
         if cancel.cancelled() {
-            // Superseded or shutting down: discard the partial plan.
-            return (0u64, 0u64);
+            // Superseded or shutting down: discard the partial plan. The
+            // caller tells the user via the returned error; the error
+            // bookkeeping stays with whichever scan is still current.
+            return Err(zbus::fdo::Error::Failed(
+                "rescan superseded or daemon shutting down".into(),
+            ));
         }
         let report = task_index.with_index_mut(|idx| apply_rescan(idx, plan));
         task_config.set_last_scan_errors(report.errors, report.error_paths.clone());
-        (report.entries as u64, report.errors as u64)
+        Ok((report.entries as u64, report.errors as u64))
     })
     .await
-    .unwrap_or((0, 0));
+    // A panic inside the blocking task (JoinError) must not be reported as a
+    // successful "0 entries added": the caller would conclude the index is
+    // reconciled when it may not be. Surface it as a D-Bus error.
+    .unwrap_or_else(|join_err| {
+        error!(error = %join_err, "rescan task panicked");
+        Err(zbus::fdo::Error::Failed("rescan task panicked".into()))
+    });
 
-    config.set_scanning(false);
+    // Only the scan that is STILL the current generation owns the flag: a
+    // superseded scan exiting late must not report scanning=false while the
+    // newer walk is still running.
+    if config.generation_cell().load(std::sync::atomic::Ordering::Relaxed) == generation {
+        config.set_scanning(false);
+    }
+    // A rescan is user-driven (the control interface or a volume mount), so it
+    // counts as activity and restarts the idle-eviction timer.
+    index.touch();
+    if let Err(err) = &added {
+        return Err(err.clone());
+    }
+    let (added, errors) = added.unwrap();
     // A rescan is user-driven (the control interface or a volume mount), so it
     // counts as activity and restarts the idle-eviction timer.
     index.touch();

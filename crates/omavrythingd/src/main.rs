@@ -66,6 +66,11 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long the watcher blocks waiting for events before checking pending moves.
 const WATCH_POLL: Duration = Duration::from_millis(500);
+// Minimum spacing between overflow-triggered full rescans: a rescan walk
+// suspends event reading, so the queue can overflow again during the rescan
+// itself; without a backoff a large sync waves rescan → overflow → rescan and
+// starves incremental updates.
+const OVERFLOW_RESCAN_COOLDOWN: Duration = Duration::from_secs(30);
 /// Default interval between periodic snapshot writes.
 const DEFAULT_SNAPSHOT_INTERVAL: u64 = 300;
 /// Idle period (seconds) after which the index is evicted to its snapshot image.
@@ -860,6 +865,8 @@ fn run_watcher(
     info!(directories = watcher.watch_count(), "watching");
 
     let mut buffer = [0u8; 8192];
+    // Cooldown for overflow-triggered rescans: see the overflow branch below.
+    let mut last_overflow_rescan: Option<std::time::Instant> = None;
     loop {
         // A runtime `SetConfig("excludes")` updates the scan config and rescans,
         // but the watcher's exclude set is otherwise fixed at startup. Apply
@@ -869,6 +876,10 @@ fn run_watcher(
         let excludes = config.scan().excludes;
         if excludes != known_excludes {
             watcher.set_excludes(GlobSet::new(&excludes));
+            // The re-walk re-attempts every watch, so the failure list starts
+            // from scratch; still-failing directories are re-recorded by the
+            // walk itself.
+            watcher.clear_failed();
             for root in index.roots() {
                 let path = root.path.clone();
                 if let Err(err) = watcher.watch_dir(&path) {
@@ -903,9 +914,47 @@ fn run_watcher(
                 // with a full rescan of the roots now instead of waiting for
                 // the next idle-rescan window to serve stale or ghost
                 // records in the meantime.
+                //
+                // Two follow-ups the recovery itself needs:
+                //   * Re-walk the roots into the watcher afterwards. The
+                //     rescan repairs the INDEX, but the dropped window may
+                //     also have hidden a `Created(dir)` event, which is what
+                //     normally adds the watch — a directory created during the
+                //     overflow would otherwise be indexed once and never
+                //     watched. Re-adding an existing watch returns the same
+                //     descriptor, so the walk is idempotent. `clear_failed`
+                //     first: the walk re-attempts every watch, so only this
+                //     walk's failures are the truth.
+                //   * A cooldown. While a rescan walks, the watcher is not
+                //     reading events, so the queue can overflow again during
+                //     the rescan itself; without a backoff a large sync waves
+                //     rescan → overflow → rescan with no incremental updates
+                //     in between. During the cooldown the idle scheduler and
+                //     the next successful overflow still reconcile.
                 if batch.iter().any(|e| matches!(e, FsEvent::Overflow)) {
-                    warn!("inotify queue overflow; rescanning the roots");
-                    rescan_roots(&index, &config, &events);
+                    if last_overflow_rescan.is_none_or(|t| t.elapsed() >= OVERFLOW_RESCAN_COOLDOWN)
+                    {
+                        warn!("inotify queue overflow; rescanning the roots");
+                        last_overflow_rescan = Some(std::time::Instant::now());
+                        rescan_roots(&index, &config, &events);
+                        watcher.clear_failed();
+                        for root in index.roots() {
+                            let path = root.path.clone();
+                            if let Err(err) = watcher.watch_dir(&path) {
+                                warn!(path = %path.display(), error = %err, "watch failed after overflow rescan");
+                            }
+                        }
+                        let failed = watcher.failed().len();
+                        if failed > reported_failed {
+                            config.set_unwatched(watcher.failed().to_vec());
+                            reported_failed = failed;
+                        }
+                    } else {
+                        warn!(
+                            cooldown_secs = OVERFLOW_RESCAN_COOLDOWN.as_secs(),
+                            "inotify queue overflow during the rescan cooldown; deferring reconciliation"
+                        );
+                    }
                     continue;
                 }
                 let scan = config.scan();
@@ -957,6 +1006,11 @@ fn rescan_roots(
         entries: 0,
         errors: 0,
     });
+    // Participate in the A3 supersession protocol like the D-Bus rescan:
+    // bumping the generation stops any walk already running (no two full
+    // walks doubling the I/O), and marks this one as the scan the status flag
+    // describes.
+    let generation = config.bump_scan_generation();
     config.set_scanning(true);
     let scan = config.scan();
     // A3: the walk stops promptly on shutdown or when a newer rescan
@@ -967,6 +1021,7 @@ fn rescan_roots(
     // the whole index (which doubled peak memory).
     let plan = plan_rescan_cancellable(&scan, Some(&cancel));
     let cancelled = cancel.cancelled();
+    let superseded = config.generation_cell().load(Ordering::Relaxed) != generation;
     let (report, entries) = if cancelled {
         warn!("rescan superseded or shutting down; discarding the partial plan");
         (ScanReport::default(), index.len() as u64)
@@ -981,8 +1036,17 @@ fn rescan_roots(
             (report, idx.len() as u64)
         })
     };
-    config.set_scanning(false);
-    config.set_last_scan_errors(report.errors, report.error_paths.clone());
+    // Only the scan that is STILL the current generation owns the status flag
+    // and the error bookkeeping: a superseded walk exiting later must not
+    // clear `scanning` while the newer walk runs, nor wipe the newer scan's
+    // error sample with an empty default report.
+    if !cancelled && !superseded {
+        config.set_scanning(false);
+        config.set_last_scan_errors(report.errors, report.error_paths.clone());
+    } else if !superseded {
+        // Cancelled but still current (shutdown path): release the flag.
+        config.set_scanning(false);
+    }
     trim_heap();
     if !report.error_paths.is_empty() {
         warn!(

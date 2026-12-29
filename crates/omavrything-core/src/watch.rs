@@ -157,8 +157,23 @@ impl Watcher {
     }
 
     /// Directories that could not be watched (watch-limit exhaustion).
+    ///
+    /// The list is only appended to by a walk and reset by `clear_failed`
+    /// before the next FULL re-walk of the roots: every re-walk re-attempts
+    /// every watch, so keeping stale entries (directories whose watch later
+    /// succeeded, or duplicates from repeated re-walks) would grow the list
+    /// without bound over the daemon's lifetime and inflate the
+    /// `unwatched_dirs` status count.
     pub fn failed(&self) -> &[PathBuf] {
         &self.failed
+    }
+
+    /// Forget the recorded failures. Call before a full re-walk of the roots
+    /// (exclude changes, overflow recovery): that walk re-attempts every
+    /// watch, so the only accurate failure list is the one the walk itself
+    /// produces.
+    pub fn clear_failed(&mut self) {
+        self.failed.clear();
     }
 
     /// The number of directories currently watched.
