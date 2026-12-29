@@ -246,6 +246,21 @@ Item {
     daemonSetupProc.running = true
   }
 
+  // Restart the system daemon (pkexec-gated; explicit user action from the
+  // settings panel only — the plugin never raises a polkit prompt on its own,
+  // same rule as the setup above). Offered only while the system daemon's
+  // socket is the connected one: restarting the system unit does not describe
+  // a user-mode daemon, and the setup row covers the not-installed case.
+  property string daemonRestartState: "idle" // idle | running | failed
+  property string daemonRestartError: ""
+
+  function restartDaemon() {
+    if (root.daemonRestartState === "running") return
+    root.daemonRestartState = "running"
+    root.daemonRestartError = ""
+    daemonRestartProc.running = true
+  }
+
   // Open the settings menu and load the current daemon configuration.
   function openSettings() {
     root.settingsOpen = true
@@ -618,6 +633,36 @@ Item {
         } else {
           var err = String(daemonSetupStderr.text || "").trim()
           root.daemonSetupError = err !== "" ? err : ("Setup failed (" + exitCode + ")")
+        }
+      }
+    }
+  }
+
+  // The escalation for a restart: pkexec shows the Omarchy polkit dialog and
+  // systemctl restarts the installed system unit. Fixed argv — no shell, no
+  // interpolation — so the command cannot be influenced by query or config
+  // input. Exit 126 means the user dismissed the prompt.
+  Process {
+    id: daemonRestartProc
+    command: ["pkexec", "systemctl", "restart", "omavrythingd.service"]
+    stdout: StdioCollector { waitForEnd: true }
+    stderr: StdioCollector { id: daemonRestartStderr; waitForEnd: true }
+    onExited: function(exitCode) {
+      if (exitCode === 0) {
+        root.daemonRestartState = "idle"
+        // The restart tears the socket down for a moment. Re-probe so
+        // `daemonAvailable` follows the daemon back up, and re-load the
+        // settings data so the version footer and volume list reflect the
+        // restarted daemon.
+        socketProbe.running = true
+        root.openSettings()
+      } else {
+        root.daemonRestartState = "failed"
+        if (exitCode === 126) {
+          root.daemonRestartError = "Authentication dismissed"
+        } else {
+          var err = String(daemonRestartStderr.text || "").trim()
+          root.daemonRestartError = err !== "" ? err : ("Restart failed (" + exitCode + ")")
         }
       }
     }
@@ -1250,6 +1295,61 @@ Item {
                   cursorShape: root.daemonSetupState === "running"
                     ? Qt.BusyCursor : Qt.PointingHandCursor
                   onClicked: root.runDaemonSetup()
+                }
+              }
+            }
+
+            // Restart the system daemon. pkexec-gated: the click raises the
+            // polkit dialog and restarts omavrythingd.service as root. Shown
+            // while the system daemon's socket is the connected one (the setup
+            // row above covers not-installed), and kept visible while a
+            // restart is in flight or failed, because a successful (or even
+            // failed) restart tears the socket down and would otherwise hide
+            // the state text the moment it mattered.
+            Item {
+              width: parent.width
+              height: root.rowHeight
+              visible: (root.daemonAvailable
+                         && root.socketPath === "/run/omavrything/omavrything.sock")
+                       || root.daemonRestartState !== "idle"
+
+              Text {
+                width: root.nameWidth
+                anchors.left: parent.left
+                anchors.verticalCenter: parent.verticalCenter
+                text: "Restart daemon"
+                color: root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+              }
+
+              Text {
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                text: {
+                  if (root.daemonRestartState === "running") return "Restarting…"
+                  if (root.daemonRestartState === "failed") {
+                    return root.daemonRestartError !== "" ? root.daemonRestartError : "Restart failed"
+                  }
+                  return "Click to restart — authentication required"
+                }
+                textFormat: Text.PlainText
+                color: root.foreground
+                opacity: {
+                  if (root.daemonRestartState === "running") return 0.6
+                  if (root.daemonRestartState === "failed") return 0.85
+                  return restartMouse.containsMouse ? 0.95 : 0.6
+                }
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+
+                MouseArea {
+                  id: restartMouse
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: root.daemonRestartState === "running"
+                    ? Qt.BusyCursor : Qt.PointingHandCursor
+                  onClicked: root.restartDaemon()
                 }
               }
             }
