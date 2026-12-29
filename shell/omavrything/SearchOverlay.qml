@@ -202,6 +202,10 @@ Item {
     root.pendingOpen = false
     root.pendingQuerySeqs = []
     root.opened = false
+    // Mirror dismiss(): the bar widget keeps showing the last query text
+    // otherwise, because the shell can close the overlay without going
+    // through dismiss().
+    root.writeQuery("")
   }
 
   // Focus the custom input. The input is created lazily by inputLoader while
@@ -558,7 +562,13 @@ Item {
 
   // Probe which daemon socket exists before the Socket binds to a path. Runs
   // once at startup so the path is correct before the first open(), and again
-  // on every open() while disconnected so a daemon that started later is found.
+  // on every open() while disconnected so a daemon that started later is found
+  // (and after a setup/restart, so the panel follows the daemon back up).
+  // `daemonUnitPresent` distinguishes "installed but not reachable right now"
+  // (the unit file exists — a transient state during a restart or systemd's
+  // restart backoff) from "not installed": the setup row must not invite a
+  // re-install during a mere restart.
+  property bool daemonUnitPresent: false
   Process {
     id: socketProbe
     running: true
@@ -572,23 +582,36 @@ Item {
       "sys=/run/omavrything/omavrything.sock; usr=$1; " +
       "if [ -S \"$sys\" ] && [ -w \"$sys\" ]; then echo system; " +
       "elif [ -n \"$usr\" ] && [ -S \"$usr\" ] && [ -w \"$usr\" ]; then echo user; " +
+      "elif [ -f /usr/lib/systemd/system/omavrythingd.service ]; then echo starting; " +
       "else echo none; fi",
       "probe", root.userSocketDir !== "" ? root.userSocketDir + "/omavrything.sock" : ""]
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
         var which = text.trim()
-        if (which === "system") root.socketPath = "/run/omavrything/omavrything.sock"
-        else if (which === "user") root.socketPath = root.userSocketDir + "/omavrything.sock"
-        else { root.socketPath = ""; root.daemonAvailable = false }
+        if (which === "system") {
+          root.socketPath = "/run/omavrything/omavrything.sock"
+          root.daemonUnitPresent = true
+        } else if (which === "user") {
+          root.socketPath = root.userSocketDir + "/omavrything.sock"
+          root.daemonUnitPresent = true
+        } else {
+          root.socketPath = ""
+          root.daemonAvailable = false
+          // "starting": neither socket is reachable but the system unit is
+          // installed — a transient state (daemon restarting, systemd
+          // backoff). "none": no socket and no unit. Either way there is
+          // nothing to connect to yet; only the footer text differs.
+          root.daemonUnitPresent = which === "starting"
+        }
         if (root.pendingOpen) {
           root.pendingOpen = false
-          if (which === "none") {
-            root.opened = false
-          } else {
+          if (which === "system" || which === "user") {
             root.opened = true
             root.rebuild()
             Qt.callLater(root.focusInput)
+          } else {
+            root.opened = false
           }
         }
       }
@@ -606,6 +629,14 @@ Item {
       root.daemonAvailable = sock.connected
       if (!sock.connected) root.pendingQuerySeqs = []
       if (sock.connected && root.opened) root.rebuild()
+      // The restart flow holds "Restarting…" until the daemon is reachable
+      // again (a successful restart tears the socket down and rebinds it).
+      if (sock.connected
+          && root.socketPath === "/run/omavrything/omavrything.sock"
+          && root.daemonRestartState === "running") {
+        root.daemonRestartState = "idle"
+        daemonRestartWatchdog.stop()
+      }
     }
   }
 
@@ -622,9 +653,12 @@ Item {
     onExited: function(exitCode) {
       if (exitCode === 0) {
         root.daemonSetupState = "idle"
-        // Re-load the settings data: the socket probe flips `daemonAvailable`
-        // on its next tick, and this refreshes the version footer and volume
-        // list immediately so the row reflects the new state.
+        // Re-probe the socket NOW: socketProbe is not periodic (it runs at
+        // startup and on open() while disconnected), so without this the
+        // panel keeps claiming the daemon is not installed until the overlay
+        // is closed and reopened. Also re-load the settings data so the
+        // version footer and volume list reflect the new daemon.
+        socketProbe.running = true
         root.openSettings()
       } else {
         root.daemonSetupState = "failed"
@@ -642,6 +676,25 @@ Item {
   // systemctl restarts the installed system unit. Fixed argv — no shell, no
   // interpolation — so the command cannot be influenced by query or config
   // input. Exit 126 means the user dismissed the prompt.
+  //
+  // On success the state stays "running" (row reads "Restarting…") until the
+  // socket comes back — the restart tears the socket down, and flipping to
+  // idle immediately would hide the row (and its feedback) exactly when the
+  // user is watching it. daemonRestartWatchdog bounds the wait.
+  Timer {
+    id: daemonRestartWatchdog
+    interval: 20000
+    repeat: false
+    onTriggered: {
+      if (root.daemonRestartState !== "running") return
+      if (root.daemonAvailable && root.socketPath === "/run/omavrything/omavrything.sock") {
+        root.daemonRestartState = "idle"
+      } else {
+        root.daemonRestartState = "failed"
+        root.daemonRestartError = "Daemon did not come back — run scripts/doctor.sh"
+      }
+    }
+  }
   Process {
     id: daemonRestartProc
     command: ["pkexec", "systemctl", "restart", "omavrythingd.service"]
@@ -649,13 +702,14 @@ Item {
     stderr: StdioCollector { id: daemonRestartStderr; waitForEnd: true }
     onExited: function(exitCode) {
       if (exitCode === 0) {
-        root.daemonRestartState = "idle"
-        // The restart tears the socket down for a moment. Re-probe so
-        // `daemonAvailable` follows the daemon back up, and re-load the
-        // settings data so the version footer and volume list reflect the
-        // restarted daemon.
+        // The socket is (about to be) down: re-probe so `daemonAvailable`
+        // follows the daemon back up, and re-load the settings data so the
+        // version footer and volume list reflect the restarted daemon. The
+        // state clears on reconnect (see the Socket handler below) or when
+        // the watchdog fires.
         socketProbe.running = true
         root.openSettings()
+        daemonRestartWatchdog.restart()
       } else {
         root.daemonRestartState = "failed"
         if (exitCode === 126) {
@@ -1276,6 +1330,10 @@ Item {
                   if (root.daemonSetupState === "failed") {
                     return root.daemonSetupError !== "" ? root.daemonSetupError : "Setup failed"
                   }
+                  // The unit is installed but no socket is reachable: a
+                  // transient state (restarting, or systemd's restart
+                  // backoff). Do not invite a re-install during it.
+                  if (root.daemonUnitPresent) return "Installed — daemon starting…"
                   return "Not installed — click to set up"
                 }
                 textFormat: Text.PlainText
