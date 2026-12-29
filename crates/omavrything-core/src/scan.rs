@@ -805,6 +805,15 @@ fn walk(dir: &Path, ctx: &WalkCtx) -> WalkBuffer {
             // need `size`/`mtime`. In names-only mode (`collect_metadata` false)
             // directories are still stat'd (a small fraction of entries) so
             // mount boundaries are respected, but files skip the stat entirely.
+            //
+            // On Unix, `DirEntry::metadata` is `symlink_metadata` (it does NOT
+            // follow the entry's symlink — std guarantees this), so a symlink
+            // is recorded with its link node's size/mtime and a broken symlink
+            // still yields metadata. That is exactly what the live-update
+            // path stores (`apply_created`/`apply_modified` use
+            // `std::fs::symlink_metadata`): scanned and live records agree on
+            // size/mtime/type for symlinks. Keep both sides non-following if
+            // the walker is ever swapped (walkdir/jwalk differ subtly).
             let metadata = if collect_metadata || is_dir {
                 entry.metadata().ok()
             } else {
@@ -1011,6 +1020,75 @@ mod tests {
         assert!(root_deadline(&table, Path::new("/mnt/net/data")).is_some());
         assert!(root_deadline(&table, Path::new("/mnt/local/data")).is_none());
         assert!(root_deadline(&table, Path::new("/elsewhere")).is_none());
+    }
+
+    #[test]
+    fn scan_symlink_metadata_matches_live_update_metadata() {
+        use crate::live::{self, FsEvent};
+        use std::os::unix::fs::symlink;
+
+        // Issue 192 parity guard: the scanner records a symlink with its LINK
+        // node's metadata (std DirEntry::metadata is symlink_metadata on
+        // Unix), exactly like the live-update path (apply_created/
+        // apply_modified use std::fs::symlink_metadata). A broken symlink must
+        // also be recorded (lstat on it succeeds). If a future walker change
+        // makes either side follow symlinks, this test fails.
+        let base = temp_dir("scan-symlink-parity");
+        fs::write(base.join("target.txt"), b"payload").unwrap();
+        fs::create_dir_all(base.join("adir")).unwrap();
+        symlink("target.txt", base.join("link.txt")).unwrap();
+        symlink("no-such-file", base.join("broken.txt")).unwrap();
+        symlink("adir", base.join("dlink")).unwrap();
+
+        let config = ScanConfig::with_roots(vec![base.clone()]);
+        let (scanned, _) = scan(&config);
+
+        // The same tree applied as live Created events into a fresh index.
+        let mut live = Index::new();
+        live.add_root(Path::new("/"), FsKind::Other);
+        let live_config = ScanConfig::with_roots(vec![]);
+        for path in [
+            base.join("target.txt"),
+            base.join("adir"),
+            base.join("link.txt"),
+            base.join("broken.txt"),
+            base.join("dlink"),
+        ] {
+            assert!(
+                live::apply(&mut live, &FsEvent::Created(path.clone()), &live_config),
+                "live apply failed for {}",
+                path.display()
+            );
+        }
+
+        for name in ["target.txt", "link.txt", "broken.txt", "dlink", "adir"] {
+            let path = base.join(name);
+            let s = scanned.find(&path).expect("scanned record missing");
+            let l = live.find(&path).expect("live record missing");
+            let (sr, lr) = (&scanned.records()[s as usize], &live.records()[l as usize]);
+            assert_eq!(
+                sr.size, lr.size,
+                "size mismatch for {name} (scanned vs live)"
+            );
+            assert_eq!(
+                sr.mtime, lr.mtime,
+                "mtime mismatch for {name} (scanned vs live)"
+            );
+            assert_eq!(
+                sr.is_symlink(),
+                lr.is_symlink(),
+                "symlink flag mismatch for {name}"
+            );
+            assert_eq!(sr.is_dir(), lr.is_dir(), "dir flag mismatch for {name}");
+        }
+
+        // The broken symlink is indexed (its lstat succeeds). Its recorded
+        // size is the link node's — the target string's length — on BOTH
+        // sides; the loop above already asserted that parity.
+        let broken = scanned.find(&base.join("broken.txt")).unwrap();
+        assert!(scanned.records()[broken as usize].is_symlink());
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
