@@ -100,7 +100,12 @@ install -m755 "$bindir/omavry" "$stage/bin/omavry"
 # verifies the download against the archive entry.
 checksums="$dist/daemon-checksums.txt"
 base_checksums="$here/scripts/daemon-checksums.txt"
-[[ -f "$base_checksums" ]] || : > "$base_checksums"
+# The committed pin file is the trust anchor (fetch-daemon.sh and install.sh
+# fail closed when it is missing). Silently creating it empty here would turn
+# that fail-closed condition into a pin file rebuilt from scratch by accident
+# (e.g. a sparse checkout) — so a missing file is an error, not a blank slate.
+[[ -f "$base_checksums" ]] ||
+  { echo "error: $base_checksums is missing; the trust anchor must not be created by a packaging run" >&2; exit 1; }
 # The generated file has two consumers with different needs: the copy staged
 # INTO the archive (per-binary pins for the current version), and the outer
 # dist/daemon-checksums.txt that checksums-add.sh merges (which must also
