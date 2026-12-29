@@ -247,7 +247,15 @@ pub fn run_block_volumes_probe() -> Vec<Volume> {
 }
 
 /// Run `probe` and publish its result to the shared cache, waking waiters.
+/// Must be called from inside the single blocking task the runner submitted.
+///
+/// The admission slot is RAII: if `probe` panics (the caller's JoinError
+/// handling aside, the panic must not wedge the shared state), the slot guard
+/// releases `in_flight` and wakes the waiters on the way out — without it a
+/// single panicked probe would make every later caller wait the full timeout
+/// and then get `Busy`, permanently, until the daemon restarts.
 fn run_with_probe(probe: impl FnOnce() -> Vec<Volume>) -> Vec<Volume> {
+    let _slot = ProbeSlotGuard::new();
     let volumes = probe();
 
     let mut state = PROBE_STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -256,7 +264,38 @@ fn run_with_probe(probe: impl FnOnce() -> Vec<Volume>) -> Vec<Volume> {
     state.cached = Some((Instant::now(), volumes.clone()));
     drop(state);
     PROBE_DONE.notify_all();
+    _slot.disarm();
     volumes
+}
+
+/// Releases the probe admission slot on drop unless disarmed (the normal
+/// path publishes the result and disarms first).
+struct ProbeSlotGuard {
+    armed: bool,
+}
+
+impl ProbeSlotGuard {
+    fn new() -> Self {
+        Self { armed: true }
+    }
+
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ProbeSlotGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut state = PROBE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if state.in_flight {
+            state.in_flight = false;
+            drop(state);
+            PROBE_DONE.notify_all();
+        }
+    }
 }
 
 /// The waiter half of an admitted [`ProbeAdmission::Waiter`]: wait for the
