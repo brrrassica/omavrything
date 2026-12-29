@@ -60,6 +60,19 @@ Item {
   // through the `omavry` CLI (which speaks the polkit-gated D-Bus interface).
   property bool settingsOpen: false
   property bool settingsBusy: false
+  // Response epochs: bumped on every (re)spawn; a handler drops any response
+  // that is not the latest request, so a slow read (daemon busy scanning)
+  // cannot overwrite fresher state. `*InFlight` is the epoch of the spawn
+  // actually started last.
+  property int configGetEpoch: 0
+  property int configInFlight: 0
+  property int volumesGetEpoch: 0
+  property int volumesInFlight: 0
+  // The optimistic-update rollback for a settings write: the key being written
+  // and its previous value (null = key absent before), applied if the daemon
+  // rejects the change.
+  property string rollbackSettingKey: ""
+  property var rollbackSettingValue: null
   property string settingsError: ""
   property var settings: ({})
   property string configCommand: "omavry"
@@ -271,6 +284,10 @@ Item {
     root.settingsError = ""
     root.volumesError = ""
     root.daemonVersion = ""
+    // Bump the epoch before spawning: the response handler drops anything
+    // that is not the latest request, so a slow stale read (or a killed
+    // superseded one) can never clobber fresh state.
+    root.configInFlight = ++root.configGetEpoch
     configGetProc.running = true
     daemonVersionProc.running = true
     root.refreshVolumes()
@@ -283,13 +300,16 @@ Item {
   // Load the detected volumes and their statuses from the daemon.
   function refreshVolumes() {
     if (!root.settingsOpen) return
+    // Epoch guard: see openSettings().
+    root.volumesInFlight = ++root.volumesGetEpoch
     volumesGetProc.running = true
   }
 
   function applyVolumes(text) {
+    if (root.volumesInFlight !== root.volumesGetEpoch) return
     var parsed
     try { parsed = JSON.parse(text) } catch (e) { root.volumesError = "Could not read volumes"; return }
-    if (!Array.isArray(parsed)) return
+    if (!Array.isArray(parsed)) { root.volumesError = "Could not read volumes"; return }
     root.volumes = parsed
   }
 
@@ -313,6 +333,7 @@ Item {
 
   // Parse `omavry config get --json` output and apply the UI-side setting.
   function applyConfig(text) {
+    if (root.configInFlight !== root.configGetEpoch) return
     var parsed
     try { parsed = JSON.parse(text) } catch (e) { root.settingsError = "Could not read settings"; return }
     if (!parsed || typeof parsed !== "object") return
@@ -333,9 +354,16 @@ Item {
   }
 
   // Persist one setting through the daemon (polkit-gated D-Bus SetConfig).
+  // The update is optimistic (the control must respond immediately), but the
+  // previous value is remembered and restored on failure — a control must not
+  // keep showing a value the daemon never accepted.
   function setSetting(key, value) {
+    if (root.settingsBusy) return
     root.settingsBusy = true
     root.settingsError = ""
+    root.rollbackSettingKey = key
+    root.rollbackSettingValue = (root.settings && root.settings[key] !== undefined)
+      ? String(root.settings[key]) : null
     // Optimistically update the local copy so the control reflects the change.
     var next = {}
     for (var k in root.settings) next[k] = root.settings[k]
@@ -343,6 +371,24 @@ Item {
     root.settings = next
     configSetProc.command = [root.configCommand, "config", "set", key, String(value)]
     configSetProc.running = true
+  }
+
+  function rollbackSetting() {
+    if (root.rollbackSettingKey === "") return
+    var next = {}
+    for (var k in root.settings) next[k] = root.settings[k]
+    if (root.rollbackSettingValue === null) {
+      delete next[root.rollbackSettingKey]
+    } else {
+      next[root.rollbackSettingKey] = root.rollbackSettingValue
+    }
+    root.settings = next
+    if (root.rollbackSettingKey === "background_opacity") {
+      var v = Number(root.rollbackSettingValue)
+      if (!isNaN(v) && v > 0) root.backgroundOpacity = v
+    }
+    root.rollbackSettingKey = ""
+    root.rollbackSettingValue = null
   }
 
   // The current value of a setting, as a string.
@@ -731,7 +777,9 @@ Item {
       onStreamFinished: root.applyConfig(text)
     }
     onExited: function(exitCode) {
-      if (exitCode !== 0) root.settingsError = "Daemon unavailable"
+      if (exitCode !== 0 && root.configInFlight === root.configGetEpoch) {
+        root.settingsError = "Daemon unavailable"
+      }
     }
   }
 
@@ -753,9 +801,14 @@ Item {
   Process {
     id: configSetProc
     stdout: StdioCollector { waitForEnd: true }
+    stderr: StdioCollector { id: configSetStderr; waitForEnd: true }
     onExited: function(exitCode) {
       root.settingsBusy = false
-      if (exitCode !== 0) root.settingsError = "Could not apply setting"
+      if (exitCode !== 0) {
+        root.rollbackSetting()
+        var err = String(configSetStderr.text || "").trim()
+        root.settingsError = err !== "" ? err : "Could not apply setting"
+      }
     }
   }
 
@@ -768,18 +821,25 @@ Item {
       onStreamFinished: root.applyVolumes(text)
     }
     onExited: function(exitCode) {
-      if (exitCode !== 0) root.volumesError = "Could not read volumes"
+      if (exitCode !== 0 && root.volumesInFlight === root.volumesGetEpoch) {
+        root.volumesError = "Could not read volumes"
+      }
     }
   }
 
-  // Mount and index one volume.
+  // Mount and index one volume. `omavry` prints the real failure (polkit
+  // denial, daemon error) on stderr with exit 1; show it instead of a
+  // flattened generic message.
   Process {
     id: volumeMountProc
     stdout: StdioCollector { waitForEnd: true }
+    stderr: StdioCollector { id: volumeMountStderr; waitForEnd: true }
     onExited: function(exitCode) {
       root.volumesBusy = false
-      if (exitCode !== 0) root.volumesError = "Could not mount volume"
-      else root.refreshVolumes()
+      if (exitCode !== 0) {
+        var err = String(volumeMountStderr.text || "").trim()
+        root.volumesError = err !== "" ? err : "Could not mount volume"
+      } else root.refreshVolumes()
     }
   }
 
@@ -787,10 +847,13 @@ Item {
   Process {
     id: volumeUnmountProc
     stdout: StdioCollector { waitForEnd: true }
+    stderr: StdioCollector { id: volumeUnmountStderr; waitForEnd: true }
     onExited: function(exitCode) {
       root.volumesBusy = false
-      if (exitCode !== 0) root.volumesError = "Could not unmount volume"
-      else root.refreshVolumes()
+      if (exitCode !== 0) {
+        var err = String(volumeUnmountStderr.text || "").trim()
+        root.volumesError = err !== "" ? err : "Could not unmount volume"
+      } else root.refreshVolumes()
     }
   }
 
