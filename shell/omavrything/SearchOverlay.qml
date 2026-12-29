@@ -278,6 +278,52 @@ Item {
     daemonRestartProc.running = true
   }
 
+  // Paste from the clipboard into the query (explicit user action, Ctrl+V).
+  //
+  // The custom input deliberately has NO ambient clipboard connection: on
+  // Qt 6.12 a native TextInput synchronously reads foreign Wayland transfers
+  // with no byte limit and no deadline (see the comment at the input Loader).
+  // This path keeps that property — the transfer only happens when the user
+  // asks for it, capped at 8 KiB by `head` and at 1 s by `timeout(1)`, plain
+  // text only — so a streaming or hostile clipboard owner can stall at most
+  // one killed one-second process, never the shell.
+  property bool pasteBusy: false
+
+  function pasteFromClipboard() {
+    if (root.pasteBusy) return
+    root.pasteBusy = true
+    pasteProc.running = true
+  }
+
+  function applyPastedText(raw) {
+    var s = String(raw || "")
+    // The query is single-line; drop control characters (newlines included)
+    // rather than injecting them into the search line.
+    s = s.replace(/[\x00-\x1F\x7F]/g, "")
+    if (s === "") return
+    root.filterText += s
+    root.selectedIndex = 0
+    root.writeQuery(root.filterText)
+    root.rebuild()
+  }
+
+  // Ask the Wayland clipboard for its best text/plain variant, bounded. No
+  // output (no clipboard owner, no text/plain type, X11-only session) is a
+  // no-op; exit status is irrelevant by design.
+  Process {
+    id: pasteProc
+    command: ["timeout", "1", "sh", "-c",
+      "t=\"$(wl-paste --list-types 2>/dev/null | grep -m1 '^text/plain')\"; " +
+      "[ -n \"$t\" ] && wl-paste --no-newline --type \"$t\" 2>/dev/null | head -c 8192",
+      "paste"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.applyPastedText(text)
+    }
+    stderr: StdioCollector { waitForEnd: true }
+    onExited: function(exitCode) { root.pasteBusy = false }
+  }
+
   // Open the settings menu and load the current daemon configuration.
   function openSettings() {
     root.settingsOpen = true
@@ -954,8 +1000,11 @@ Item {
           // Loader on `opened` only removed the input while the window was
           // hidden; the class remained while the overlay was open. A custom
           // input has no clipboard connection at all, so the class cannot
-          // recur. The Loader still gates creation on the open state so the
-          // field only exists while the user is actually searching.
+          // recur. Paste exists as an explicit, bounded Ctrl+V action (see
+          // pasteFromClipboard) — never as an ambient transfer. The Loader
+          // still gates creation on the open state so the field only exists
+          // while the user is actually searching. Complex-input-method
+          // composition (IME preedit) is not supported by this custom field.
           Loader {
             id: inputLoader
             anchors.left: searchGlyph.right
@@ -1089,6 +1138,9 @@ Item {
                 else if (event.key === Qt.Key_PageDown) { root.select(10); event.accepted = true }
                 else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) { root.activate(); event.accepted = true }
                 else if (event.key === Qt.Key_Backspace || event.key === Qt.Key_Delete) { input.backspace(); event.accepted = true }
+                else if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_V) {
+                  root.pasteFromClipboard(); event.accepted = true
+                }
                 else if (event.text.length > 0 && event.text.charCodeAt(0) >= 0x20) { input.appendText(event.text); event.accepted = true }
               }
             }
