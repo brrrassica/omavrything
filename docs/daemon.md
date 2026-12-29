@@ -37,9 +37,9 @@ mtime require one `stat` per file. `--no-metadata` skips that stat for files
 faster but leaves `size`/`mtime` at zero in results.
 
 The socket defaults to `/run/omavrything/omavrything.sock` when running as root
-and `$XDG_RUNTIME_DIR/omavrything.sock` (falling back to
-`/tmp/omavrything.sock`) otherwise. The system service fixes the system path on
-its command line. The socket is created mode `0660`, group `omavrything`. Every
+and `$XDG_RUNTIME_DIR/omavrything.sock` otherwise. The system service fixes the
+system path on its command line. The socket is created mode `0660`, group
+`omavrything`. Every
 connection is checked with `SO_PEERCRED`: root, the daemon's own uid, and
 members of the `omavrything` group are allowed. A single
 daemon per socket is enforced with an exclusive `flock` on `<socket>.lock`, so a
@@ -89,13 +89,18 @@ persisted to a separate **state** config, so the shipped
 the state file, then applies command-line flags (CLI > state > base > defaults).
 
 The settable keys are `excludes`, `scan_interval`, `snapshot_interval`,
-`evict_idle_secs`, `ntfs`, `log_level`, `background_opacity`, and
-`candidate_index`. `log_level` takes effect immediately; `ntfs = true` triggers
+`evict_idle_secs`, `ntfs`, `ntfs_remount_readonly`, `log_level`,
+`background_opacity`, and `candidate_index`. `log_level` takes effect
+immediately; `ntfs = true` triggers
 NTFS detection and indexing; `candidate_index` enables or disables the derived
 trigram index at runtime; `background_opacity` is a UI-only value the daemon
 stores and serves but does not otherwise use. The `volumes` key is written by
 the daemon itself when a volume is mounted through the settings UI; it is not a
 `SetConfig` key.
+
+SetConfig persists each key BEFORE applying it to the live state: a failed
+save (disk full, read-only state dir) is returned as an error and the daemon
+keeps the old value, so memory and disk never diverge.
 
 `ntfs_remount_readonly` (a comma-separated list of NTFS volume UUIDs) is both a
 config-file key and a `SetConfig` key. It is **empty by default**: automatic
@@ -266,6 +271,11 @@ omavry unmount-volume <device>     # unmount a volume and drop its index (D-Bus,
 omavry config get [--json]         # the current configuration
 omavry config set <key> <value>    # set a value (D-Bus, polkit)
 ```
+
+> **Note:** `omavry mount` remounts the volume READ-ONLY so the daemon can
+> use the faster MFT path — the desktop then has no write access to that
+> partition while the daemon runs. Unmount it (`omavry unmount-volume`) to
+> return it to the desktop writable.
 
 `search`, `status`, and `volumes` are read-only; `rescan`, `mount`,
 `mount-volume`, `unmount-volume`, and `config set` for a privileged key are

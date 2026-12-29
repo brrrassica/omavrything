@@ -21,6 +21,15 @@
 #   1    the install did not complete
 #   126  pkexec: authentication dismissed or not authorized
 #   127  pkexec: the installer could not be executed
+#
+# Known residual risk (issue #196): install.sh is read from the user-writable
+# plugin tree AFTER the polkit dialog is accepted, so a user-level process can
+# swap it in the authorization-to-exec window; the installer's internal
+# snapshots/verifications all live inside the very file that can be swapped.
+# Fully closing this needs a root-owned helper installed at a previous root
+# moment (AUR/archive install) that copies and digest-checks the installer
+# before executing it — tracked in #196. Exposure is bounded by the rule that
+# pkexec is only ever raised by an explicit user action, never automatically.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

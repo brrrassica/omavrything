@@ -175,6 +175,16 @@ fn search(query: &str, json: bool) -> i32 {
         return 1;
     }
 
+    // The retry window elapsed while the index was still materializing
+    // (evicted). Printing "0 of 0 result(s)" would present an empty page as a
+    // final answer — indistinguishable from "no matches". Say so and fail
+    // instead — HUMAN output only: JSON consumers read `state: "loading"`
+    // from the body themselves, and refusing to print it would break them.
+    if !json && response.is_loading() {
+        eprintln!("index is reloading (evicted); try again shortly");
+        return 1;
+    }
+
     if json {
         match serde_json::to_string(&response) {
             Ok(text) => print_line(&text),

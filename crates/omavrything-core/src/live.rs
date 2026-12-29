@@ -20,6 +20,10 @@ pub enum FsEvent {
     Renamed { from: PathBuf, to: PathBuf },
     /// A file's contents or metadata changed.
     Modified(PathBuf),
+    /// The kernel's inotify event queue overflowed (`IN_Q_OVERFLOW`): events
+    /// were dropped. No incremental replay can recover them, so the consumer
+    /// must rescan the roots to reconcile (issue 189).
+    Overflow,
 }
 
 #[cfg(unix)]
@@ -65,6 +69,9 @@ pub fn apply(index: &mut Index, event: &FsEvent, config: &ScanConfig) -> bool {
                 apply_modified(index, path)
             }
         }
+        // An overflow is consumed by the caller (a full rescan), not by the
+        // index.
+        FsEvent::Overflow => false,
     }
 }
 
@@ -163,6 +170,9 @@ pub fn apply_delta_with_subtree(
                 delta_modified(delta, by_path, subtree, records, paths, path)
             }
         }
+        // An overflow is consumed by the caller (a full rescan), not by the
+        // index.
+        FsEvent::Overflow => false,
     }
 }
 

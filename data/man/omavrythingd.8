@@ -70,6 +70,14 @@ Disable snapshot persistence.
 .B \-\-snapshot-interval \fIsecs\fR
 Snapshot write interval in seconds (0 disables; default 300).
 .TP
+.B \-\-state-config \fIpath\fR
+Runtime state config written by
+.BR SetConfig .
+Defaults to
+.I /var/lib/omavrything/config.toml
+as root, otherwise
+.IR $XDG_STATE_HOME/omavrything/config.toml .
+.TP
 .B \-\-evict-idle-secs \fIsecs\fR
 Idle period in seconds after which the index is evicted to its snapshot
 image, falling back to a small resident delta (0 disables; default 0).
@@ -104,10 +112,16 @@ Persisted index snapshot for warm starts.
 .I /var/lib/omavrything/config.toml
 State written by the daemon (for example, remembered NTFS mounts).
 .TP
+.I /var/lib/omavrything/ntfs.state
+Persisted NTFS index state (per-volume MFT progress).
+.TP
+.I /var/lib/omavrything/mounts.state
+Recorded daemon-owned NTFS mounts, used to reconcile stale mounts and to
+authorize remounts by filesystem UUID.
+.TP
 .I /run/omavrything/omavrything.sock
 Unix socket for the search hot path.
 .SH SEE ALSO
-.BR omavry (1),
 .BR systemctl (1)
 .SH AUTHOR
 Sam Ralial <sam@alatcerdas.tech>

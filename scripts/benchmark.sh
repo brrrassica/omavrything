@@ -126,7 +126,9 @@ say() { printf '%s\n' "$*" >&2; }
 section() { printf '\n== %s ==\n' "$*" >&2; }
 
 tmp="$(mktemp -d)"
-chmod 755 "$tmp"
+# Client and daemon run as the SAME user here (unlike ci-smoke, which needs
+# cross-user traversal for its separate smoke user) — the default 0700 is
+# what we want: results.tsv, daemon.log and the sample files stay private.
 results="$tmp/results.tsv"
 : > "$results"
 py="$tmp/bench.py"

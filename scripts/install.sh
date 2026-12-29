@@ -101,6 +101,14 @@ atomic_dir_swap() {
   local runner="$1" staged="$2" dest="$3"
   local old="${dest}.old-$$"
   local moved_old=0
+  # The aside tree must never survive a failed swap: cleanup_staging only
+  # knows the staged trees, so a stranded `$dest.old-$$` would leak the
+  # previous install to disk forever.
+  cleanup_old() {
+    if [[ "$moved_old" -eq 1 ]]; then
+      "$runner" rm -rf "$old" || true
+    fi
+  }
 
   if [[ -e "$dest" || -L "$dest" ]]; then
     "$runner" rm -rf "$old" || return 1
@@ -109,13 +117,23 @@ atomic_dir_swap() {
   fi
   if ! "$runner" mv -T "$staged" "$dest"; then
     if [[ "$moved_old" -eq 1 ]]; then
-      "$runner" mv -T "$old" "$dest" || true
+      # Restore the previous install. One retry: a transient rename race
+      # (e.g. a file manager holding the dir open) should not cost the
+      # host its working tree. If the restore STILL fails, say so loudly —
+      # silently leaving the destination missing (the old `|| true`) is the
+      # worst possible outcome short of data loss.
+      "$runner" mv -T "$old" "$dest" || "$runner" mv -T "$old" "$dest" || {
+        echo "error: could not restore $old to $dest after a failed install swap" >&2
+        echo "       the previous install is at $old; move it back manually:" >&2
+        echo "           mv -T '$old' '$dest'" >&2
+        moved_old=0
+        return 1
+      }
+      moved_old=0
     fi
     return 1
   fi
-  if [[ "$moved_old" -eq 1 ]]; then
-    "$runner" rm -rf "$old" || true
-  fi
+  cleanup_old
 }
 
 # Locate the release binaries. They live in bin/ at the top level, the same
@@ -195,7 +213,7 @@ if [[ "$no_verify" == 0 ]]; then
       [[ -n "$name" && "$digest" != "#"* ]] || continue
       current="$(awk -v f="$name" '$2 == f { print $1; exit }' "$checksums")"
       [[ "$current" == "$digest" ]] ||
-        die "pinned digest for $name differs from the recorded install pins in $recorded; if this re-pin was deliberate, remove $recorded and re-run"
+        die "pinned digest for $name differs from the recorded install pins in $recorded; if this re-pin was deliberate, remove $recorded and re-run (or run sudo ./scripts/uninstall.sh once, which removes it)"
     done <"$recorded"
   fi
   arch="$(uname -m)"

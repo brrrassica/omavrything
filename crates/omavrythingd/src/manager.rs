@@ -70,6 +70,18 @@ enum State {
     },
 }
 
+/// RAII guard for `searches_in_flight`: decrements the counter on drop, so a
+/// panic unwinding out of the search path (the daemon contains panics per
+/// request) cannot leak the count — compaction is gated on the count being
+/// zero, and a leaked count would permanently disable it.
+struct SearchInFlight<'a>(&'a AtomicUsize);
+
+impl Drop for SearchInFlight<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Owns the index and its eviction lifecycle.
 pub struct IndexManager {
     state: RwLock<State>,
@@ -169,8 +181,12 @@ impl IndexManager {
         self.touch();
         // Counted before the read-lock attempt so the mutation path sees a
         // search that is still *waiting* for the lock, not just one already
-        // holding it (issue 154).
+        // holding it (issue 154). The decrement is RAII: the daemon contains
+        // panics, so a panic unwinding out of the search path would skip a
+        // bare fetch_sub and leak the count — compaction (gated on the count
+        // being zero) would then never run again.
         self.searches_in_flight.fetch_add(1, Ordering::Relaxed);
+        let _in_flight = SearchInFlight(&self.searches_in_flight);
         let loading = self.is_loading();
         let state = self.state.read().unwrap_or_else(|e| e.into_inner());
         let outcome = match &*state {
@@ -178,7 +194,6 @@ impl IndexManager {
             State::Image { .. } => (SearchOutcome::default(), true),
         };
         drop(state);
-        self.searches_in_flight.fetch_sub(1, Ordering::Relaxed);
         outcome
     }
 

@@ -22,6 +22,14 @@ TimeoutStopSec=30s
 # SIGKILL first) and sweep any mount the daemon could not release before the
 # local filesystems are unmounted, so a forced close cannot leave the NTFS
 # volume dirty.
+#
+# The ExecStopPost sweep is deliberately blunt: it lazy-unmounts EVERYTHING
+# under /run/omavrything/ntfs — including a mount an administrator placed
+# there manually. Accepted: a stale daemon-owned NTFS mount left behind by a
+# forced close is the failure this recovers from, and reconciling against
+# mounts.state here would risk skipping a mount whose state file was lost
+# mid-write — exactly the case needing recovery. Keep foreign mounts out of
+# this daemon-private tree (tmpfiles creates it 0750 omavrything:omavrything).
 KillSignal=SIGTERM
 ExecStopPost=+/bin/sh -c 'umount -l /run/omavrything/ntfs/* 2>/dev/null; true'
 

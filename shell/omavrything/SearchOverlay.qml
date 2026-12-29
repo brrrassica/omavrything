@@ -60,6 +60,19 @@ Item {
   // through the `omavry` CLI (which speaks the polkit-gated D-Bus interface).
   property bool settingsOpen: false
   property bool settingsBusy: false
+  // Response epochs: bumped on every (re)spawn; a handler drops any response
+  // that is not the latest request, so a slow read (daemon busy scanning)
+  // cannot overwrite fresher state. `*InFlight` is the epoch of the spawn
+  // actually started last.
+  property int configGetEpoch: 0
+  property int configInFlight: 0
+  property int volumesGetEpoch: 0
+  property int volumesInFlight: 0
+  // The optimistic-update rollback for a settings write: the key being written
+  // and its previous value (null = key absent before), applied if the daemon
+  // rejects the change.
+  property string rollbackSettingKey: ""
+  property var rollbackSettingValue: null
   property string settingsError: ""
   property var settings: ({})
   property string configCommand: "omavry"
@@ -202,6 +215,11 @@ Item {
     root.pendingOpen = false
     root.pendingQuerySeqs = []
     root.opened = false
+    root.probeRecoveryLeft = 0
+    // Mirror dismiss(): the bar widget keeps showing the last query text
+    // otherwise, because the shell can close the overlay without going
+    // through dismiss().
+    root.writeQuery("")
   }
 
   // Focus the custom input. The input is created lazily by inputLoader while
@@ -216,6 +234,7 @@ Item {
     root.pendingQuerySeqs = []
     root.opened = false
     root.settingsOpen = false
+    root.probeRecoveryLeft = 0
     root.writeQuery("")
     if (root.shell && typeof root.shell.hide === "function")
       root.shell.hide((root.manifest && root.manifest.id) || "omavrything")
@@ -246,12 +265,85 @@ Item {
     daemonSetupProc.running = true
   }
 
+  // Restart the system daemon (pkexec-gated; explicit user action from the
+  // settings panel only — the plugin never raises a polkit prompt on its own,
+  // same rule as the setup above). Offered only while the system daemon's
+  // socket is the connected one: restarting the system unit does not describe
+  // a user-mode daemon, and the setup row covers the not-installed case.
+  property string daemonRestartState: "idle" // idle | running | failed
+  property string daemonRestartError: ""
+
+  function restartDaemon() {
+    if (root.daemonRestartState === "running") return
+    root.daemonRestartState = "running"
+    root.daemonRestartError = ""
+    daemonRestartProc.running = true
+  }
+
+  // Paste from the clipboard into the query (explicit user action, Ctrl+V).
+  //
+  // The custom input deliberately has NO ambient clipboard connection: on
+  // Qt 6.12 a native TextInput synchronously reads foreign Wayland transfers
+  // with no byte limit and no deadline (see the comment at the input Loader).
+  // This path keeps that property — the transfer only happens when the user
+  // asks for it, capped at 8 KiB by `head` and at 1 s by `timeout(1)`, plain
+  // text only — so a streaming or hostile clipboard owner can stall at most
+  // one killed one-second process, never the shell.
+  property bool pasteBusy: false
+
+  function pasteFromClipboard() {
+    if (root.pasteBusy) return
+    root.pasteBusy = true
+    pasteProc.running = true
+  }
+
+  function applyPastedText(raw) {
+    var s = String(raw || "")
+    // The query is single-line; drop control characters (newlines included)
+    // rather than injecting them into the search line.
+    s = s.replace(/[\x00-\x1F\x7F]/g, "")
+    if (s === "") return
+    root.filterText += s
+    root.selectedIndex = 0
+    root.writeQuery(root.filterText)
+    root.rebuild()
+  }
+
+  // Ask the Wayland clipboard for its best text/plain variant, bounded. No
+  // output (no clipboard owner, no text/plain type, X11-only session) is a
+  // no-op; exit status is irrelevant by design.
+  Process {
+    id: pasteProc
+    command: ["timeout", "1", "sh", "-c",
+      "t=\"$(wl-paste --list-types 2>/dev/null | grep -m1 '^text/plain')\"; " +
+      "[ -n \"$t\" ] && wl-paste --no-newline --type \"$t\" 2>/dev/null | head -c 8192",
+      "paste"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.applyPastedText(text)
+    }
+    stderr: StdioCollector { waitForEnd: true }
+    // FailedToStart (no `timeout`/`wl-paste`/`sh` on PATH) emits no `exited`;
+    // without this pasteBusy would wedge and Ctrl+V would die silently.
+    property bool startedOk: false
+    onStarted: startedOk = true
+    onRunningChanged: if (!running && !startedOk) { startedOk = false; root.pasteBusy = false }
+    onExited: function(exitCode) { startedOk = false; root.pasteBusy = false }
+  }
+
   // Open the settings menu and load the current daemon configuration.
   function openSettings() {
     root.settingsOpen = true
     root.settingsError = ""
     root.volumesError = ""
     root.daemonVersion = ""
+    // Bump the epoch: a response handler drops anything whose process
+    // STARTED before the latest request. Quickshell does not restart a
+    // running Process — a new request queues a chained spawn — so a slow
+    // in-flight response would otherwise be applied after the newer request
+    // was made but before it started. The in-flight epoch is captured at
+    // actual start (onStarted), which is what makes the comparison real.
+    root.configGetEpoch += 1
     configGetProc.running = true
     daemonVersionProc.running = true
     root.refreshVolumes()
@@ -264,13 +356,16 @@ Item {
   // Load the detected volumes and their statuses from the daemon.
   function refreshVolumes() {
     if (!root.settingsOpen) return
+    // Epoch guard: see openSettings().
+    root.volumesGetEpoch += 1
     volumesGetProc.running = true
   }
 
   function applyVolumes(text) {
+    if (root.volumesInFlight !== root.volumesGetEpoch) return
     var parsed
     try { parsed = JSON.parse(text) } catch (e) { root.volumesError = "Could not read volumes"; return }
-    if (!Array.isArray(parsed)) return
+    if (!Array.isArray(parsed)) { root.volumesError = "Could not read volumes"; return }
     root.volumes = parsed
   }
 
@@ -294,6 +389,7 @@ Item {
 
   // Parse `omavry config get --json` output and apply the UI-side setting.
   function applyConfig(text) {
+    if (root.configInFlight !== root.configGetEpoch) return
     var parsed
     try { parsed = JSON.parse(text) } catch (e) { root.settingsError = "Could not read settings"; return }
     if (!parsed || typeof parsed !== "object") return
@@ -314,9 +410,16 @@ Item {
   }
 
   // Persist one setting through the daemon (polkit-gated D-Bus SetConfig).
+  // The update is optimistic (the control must respond immediately), but the
+  // previous value is remembered and restored on failure — a control must not
+  // keep showing a value the daemon never accepted.
   function setSetting(key, value) {
+    if (root.settingsBusy) return
     root.settingsBusy = true
     root.settingsError = ""
+    root.rollbackSettingKey = key
+    root.rollbackSettingValue = (root.settings && root.settings[key] !== undefined)
+      ? String(root.settings[key]) : null
     // Optimistically update the local copy so the control reflects the change.
     var next = {}
     for (var k in root.settings) next[k] = root.settings[k]
@@ -324,6 +427,24 @@ Item {
     root.settings = next
     configSetProc.command = [root.configCommand, "config", "set", key, String(value)]
     configSetProc.running = true
+  }
+
+  function rollbackSetting() {
+    if (root.rollbackSettingKey === "") return
+    var next = {}
+    for (var k in root.settings) next[k] = root.settings[k]
+    if (root.rollbackSettingValue === null) {
+      delete next[root.rollbackSettingKey]
+    } else {
+      next[root.rollbackSettingKey] = root.rollbackSettingValue
+    }
+    root.settings = next
+    if (root.rollbackSettingKey === "background_opacity") {
+      var v = Number(root.rollbackSettingValue)
+      if (!isNaN(v) && v > 0) root.backgroundOpacity = v
+    }
+    root.rollbackSettingKey = ""
+    root.rollbackSettingValue = null
   }
 
   // The current value of a setting, as a string.
@@ -543,7 +664,26 @@ Item {
 
   // Probe which daemon socket exists before the Socket binds to a path. Runs
   // once at startup so the path is correct before the first open(), and again
-  // on every open() while disconnected so a daemon that started later is found.
+  // on every open() while disconnected so a daemon that started later is found
+  // (and after a setup/restart, so the panel follows the daemon back up).
+  // `daemonUnitPresent` distinguishes "installed but not reachable right now"
+  // (the unit file exists — a transient state during a restart or systemd's
+  // restart backoff) from "not installed": the setup row must not invite a
+  // re-install during a mere restart.
+  property bool daemonUnitPresent: false
+  // Bounded recovery retries for the socket probe: after a setup/restart the
+  // unit is Type=simple, so `systemctl restart` (and therefore the process's
+  // exit) can precede the daemon binding its socket — a single probe answers
+  // "starting"/"none" and would otherwise leave the panel on the stale state
+  // with no retry. Each retry re-runs the probe; the chain stops when the
+  // socket resolves or the budget is spent (see the probe handler).
+  property int probeRecoveryLeft: 0
+  Timer {
+    id: probeRetry
+    interval: 700
+    repeat: false
+    onTriggered: socketProbe.running = true
+  }
   Process {
     id: socketProbe
     running: true
@@ -557,23 +697,44 @@ Item {
       "sys=/run/omavrything/omavrything.sock; usr=$1; " +
       "if [ -S \"$sys\" ] && [ -w \"$sys\" ]; then echo system; " +
       "elif [ -n \"$usr\" ] && [ -S \"$usr\" ] && [ -w \"$usr\" ]; then echo user; " +
+      "elif [ -f /usr/lib/systemd/system/omavrythingd.service ]; then echo starting; " +
       "else echo none; fi",
       "probe", root.userSocketDir !== "" ? root.userSocketDir + "/omavrything.sock" : ""]
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
         var which = text.trim()
-        if (which === "system") root.socketPath = "/run/omavrything/omavrything.sock"
-        else if (which === "user") root.socketPath = root.userSocketDir + "/omavrything.sock"
-        else { root.socketPath = ""; root.daemonAvailable = false }
+        if (which === "system") {
+          root.socketPath = "/run/omavrything/omavrything.sock"
+          root.daemonUnitPresent = true
+        } else if (which === "user") {
+          root.socketPath = root.userSocketDir + "/omavrything.sock"
+          root.daemonUnitPresent = true
+        } else {
+          root.socketPath = ""
+          root.daemonAvailable = false
+          // "starting": neither socket is reachable but the system unit is
+          // installed — a transient state (daemon restarting, systemd
+          // backoff). "none": no socket and no unit. Either way there is
+          // nothing to connect to yet; only the footer text differs.
+          root.daemonUnitPresent = which === "starting"
+          // A recovery chain is pending (setup/restart just succeeded):
+          // retry — Type=simple means the daemon can bind AFTER the
+          // triggering command returned.
+          if (root.probeRecoveryLeft > 0) {
+            root.probeRecoveryLeft -= 1
+            probeRetry.restart()
+          }
+        }
+        if (which === "system" || which === "user") root.probeRecoveryLeft = 0
         if (root.pendingOpen) {
           root.pendingOpen = false
-          if (which === "none") {
-            root.opened = false
-          } else {
+          if (which === "system" || which === "user") {
             root.opened = true
             root.rebuild()
             Qt.callLater(root.focusInput)
+          } else {
+            root.opened = false
           }
         }
       }
@@ -591,6 +752,18 @@ Item {
       root.daemonAvailable = sock.connected
       if (!sock.connected) root.pendingQuerySeqs = []
       if (sock.connected && root.opened) root.rebuild()
+      // The restart flow holds "Restarting…" until the daemon is reachable
+      // again (a successful restart tears the socket down and rebinds it).
+      // A LATER reconnect also clears a failed restart: the daemon came back
+      // (possibly via the user's own recovery), and the row must stop
+      // showing the scary error while the socket is fine.
+      if (sock.connected
+          && root.socketPath === "/run/omavrything/omavrything.sock"
+          && (root.daemonRestartState === "running"
+              || root.daemonRestartState === "failed")) {
+        root.daemonRestartState = "idle"
+        daemonRestartWatchdog.stop()
+      }
     }
   }
 
@@ -599,18 +772,38 @@ Item {
   // the standard `omarchy plugin add` location. Exit 126 = prompt dismissed.
   Process {
     id: daemonSetupProc
+    // FailedToStart (bootstrap.sh not found / not executable) emits no
+    // `exited`: reset the state so the row does not hang at "Setting up…".
+    property bool startedOk: false
+    onStarted: startedOk = true
+    onRunningChanged: {
+      if (!running && !startedOk && root.daemonSetupState === "running") {
+        startedOk = false
+        root.daemonSetupState = "failed"
+        root.daemonSetupError = "Could not start the installer"
+      }
+    }
     command: ["sh", "-c",
       "s=\"$1\"; [ -f \"$s\" ] || s=\"$2\"; exec sh \"$s\" \"$3\"",
       "bootstrap", root.bootstrapScript, root.bootstrapScriptFallback, "--force"]
     stdout: StdioCollector { waitForEnd: true }
     stderr: StdioCollector { id: daemonSetupStderr; waitForEnd: true }
     onExited: function(exitCode) {
+      startedOk = false
       if (exitCode === 0) {
         root.daemonSetupState = "idle"
-        // Re-load the settings data: the socket probe flips `daemonAvailable`
-        // on its next tick, and this refreshes the version footer and volume
-        // list immediately so the row reflects the new state.
-        root.openSettings()
+        // Re-probe the socket NOW: socketProbe is not periodic (it runs at
+        // startup and on open() while disconnected), so without this the
+        // panel keeps claiming the daemon is not installed until the overlay
+        // is closed and reopened. The unit is Type=simple, so `systemctl
+        // restart` returns before the daemon binds: ONE probe can answer
+        // "starting". Retry on a short interval until the socket resolves
+        // (bounded — see the probe handler). Only refresh the panel when it
+        // is still open: the pkexec dialog can outlive the panel, and
+        // re-opening it spontaneously would flash "Daemon unavailable".
+        root.probeRecoveryLeft = 8
+        socketProbe.running = true
+        if (root.settingsOpen) root.openSettings()
       } else {
         root.daemonSetupState = "failed"
         if (exitCode === 126) {
@@ -623,16 +816,98 @@ Item {
     }
   }
 
+  // The escalation for a restart: pkexec shows the Omarchy polkit dialog and
+  // systemctl restarts the installed system unit. Fixed argv — no shell, no
+  // interpolation — so the command cannot be influenced by query or config
+  // input. Exit 126 means the user dismissed the prompt.
+  //
+  // On success the state stays "running" (row reads "Restarting…") until the
+  // socket comes back — the restart tears the socket down, and flipping to
+  // idle immediately would hide the row (and its feedback) exactly when the
+  // user is watching it. daemonRestartWatchdog bounds the wait.
+  Timer {
+    id: daemonRestartWatchdog
+    interval: 20000
+    repeat: false
+    onTriggered: {
+      if (root.daemonRestartState !== "running") return
+      if (root.daemonAvailable && root.socketPath === "/run/omavrything/omavrything.sock") {
+        root.daemonRestartState = "idle"
+      } else {
+        root.daemonRestartState = "failed"
+        root.daemonRestartError = "Daemon did not come back — run scripts/doctor.sh"
+      }
+    }
+  }
+  Process {
+    id: daemonRestartProc
+    command: ["pkexec", "systemctl", "restart", "omavrythingd.service"]
+    stdout: StdioCollector { waitForEnd: true }
+    stderr: StdioCollector { id: daemonRestartStderr; waitForEnd: true }
+    // FailedToStart (pkexec/systemctl not found) emits no `exited`: reset
+    // immediately, or the row would hang at "Restarting…" forever.
+    property bool startedOk: false
+    onStarted: startedOk = true
+    onRunningChanged: {
+      if (!running && !startedOk && root.daemonRestartState === "running") {
+        startedOk = false
+        root.daemonRestartState = "failed"
+        root.daemonRestartError = "Could not start systemctl"
+      }
+    }
+    onExited: function(exitCode) {
+      startedOk = false
+      if (exitCode === 0) {
+        // The socket is (about to be) down: re-probe so `daemonAvailable`
+        // follows the daemon back up, and re-load the settings data so the
+        // version footer and volume list reflect the restarted daemon. The
+        // state clears on reconnect (see the Socket handler below) or when
+        // the watchdog fires. The probe retry chain covers systemd's
+        // Type=simple window (`restart` returns before the daemon binds).
+        root.probeRecoveryLeft = 8
+        socketProbe.running = true
+        if (root.settingsOpen) root.openSettings()
+        daemonRestartWatchdog.restart()
+      } else {
+        root.daemonRestartState = "failed"
+        if (exitCode === 126) {
+          root.daemonRestartError = "Authentication dismissed"
+        } else {
+          var err = String(daemonRestartStderr.text || "").trim()
+          root.daemonRestartError = err !== "" ? err : ("Restart failed (" + exitCode + ")")
+        }
+      }
+    }
+  }
+
   // Read the daemon configuration for the settings menu.
   Process {
     id: configGetProc
     command: [root.configCommand, "config", "get", "--json"]
+    // The in-flight epoch is captured when this spawn actually STARTS: a
+    // newer request (bumping configGetEpoch without starting yet — Quickshell
+    // chains spawns) leaves the guard out of sync, so this process's stale
+    // response is dropped.
+    property bool startedOk: false
+    onStarted: {
+      startedOk = true
+      root.configInFlight = root.configGetEpoch
+    }
+    onRunningChanged: {
+      if (!running && !startedOk && root.settingsOpen) {
+        // FailedToStart (omavry not on PATH): Quickshell emits no `exited`.
+        startedOk = false
+        root.settingsError = "omavry could not be started"
+      }
+    }
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: root.applyConfig(text)
     }
     onExited: function(exitCode) {
-      if (exitCode !== 0) root.settingsError = "Daemon unavailable"
+      if (exitCode !== 0 && root.configInFlight === root.configGetEpoch) {
+        root.settingsError = "Daemon unavailable"
+      }
     }
   }
 
@@ -654,9 +929,29 @@ Item {
   Process {
     id: configSetProc
     stdout: StdioCollector { waitForEnd: true }
+    stderr: StdioCollector { id: configSetStderr; waitForEnd: true }
+    // FailedToStart (omavry missing from the shell's PATH) emits no `exited`,
+    // so without this the busy flag — now a real re-entrancy gate — would
+    // wedge at true and every later settings write would be silently
+    // ignored.
+    property bool startedOk: false
+    onStarted: startedOk = true
+    onRunningChanged: {
+      if (!running && !startedOk && root.settingsBusy) {
+        startedOk = false
+        root.settingsBusy = false
+        root.rollbackSetting()
+        root.settingsError = "omavry could not be started"
+      }
+    }
     onExited: function(exitCode) {
+      startedOk = false
       root.settingsBusy = false
-      if (exitCode !== 0) root.settingsError = "Could not apply setting"
+      if (exitCode !== 0) {
+        root.rollbackSetting()
+        var err = String(configSetStderr.text || "").trim()
+        root.settingsError = err !== "" ? err : "Could not apply setting"
+      }
     }
   }
 
@@ -664,23 +959,41 @@ Item {
   Process {
     id: volumesGetProc
     command: [root.configCommand, "volumes", "--json"]
+    property bool startedOk: false
+    onStarted: {
+      startedOk = true
+      root.volumesInFlight = root.volumesGetEpoch
+    }
+    onRunningChanged: {
+      if (!running && !startedOk && root.settingsOpen) {
+        startedOk = false
+        root.volumesError = "omavry could not be started"
+      }
+    }
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: root.applyVolumes(text)
     }
     onExited: function(exitCode) {
-      if (exitCode !== 0) root.volumesError = "Could not read volumes"
+      if (exitCode !== 0 && root.volumesInFlight === root.volumesGetEpoch) {
+        root.volumesError = "Could not read volumes"
+      }
     }
   }
 
-  // Mount and index one volume.
+  // Mount and index one volume. `omavry` prints the real failure (polkit
+  // denial, daemon error) on stderr with exit 1; show it instead of a
+  // flattened generic message.
   Process {
     id: volumeMountProc
     stdout: StdioCollector { waitForEnd: true }
+    stderr: StdioCollector { id: volumeMountStderr; waitForEnd: true }
     onExited: function(exitCode) {
       root.volumesBusy = false
-      if (exitCode !== 0) root.volumesError = "Could not mount volume"
-      else root.refreshVolumes()
+      if (exitCode !== 0) {
+        var err = String(volumeMountStderr.text || "").trim()
+        root.volumesError = err !== "" ? err : "Could not mount volume"
+      } else root.refreshVolumes()
     }
   }
 
@@ -688,10 +1001,13 @@ Item {
   Process {
     id: volumeUnmountProc
     stdout: StdioCollector { waitForEnd: true }
+    stderr: StdioCollector { id: volumeUnmountStderr; waitForEnd: true }
     onExited: function(exitCode) {
       root.volumesBusy = false
-      if (exitCode !== 0) root.volumesError = "Could not unmount volume"
-      else root.refreshVolumes()
+      if (exitCode !== 0) {
+        var err = String(volumeUnmountStderr.text || "").trim()
+        root.volumesError = err !== "" ? err : "Could not unmount volume"
+      } else root.refreshVolumes()
     }
   }
 
@@ -792,8 +1108,11 @@ Item {
           // Loader on `opened` only removed the input while the window was
           // hidden; the class remained while the overlay was open. A custom
           // input has no clipboard connection at all, so the class cannot
-          // recur. The Loader still gates creation on the open state so the
-          // field only exists while the user is actually searching.
+          // recur. Paste exists as an explicit, bounded Ctrl+V action (see
+          // pasteFromClipboard) — never as an ambient transfer. The Loader
+          // still gates creation on the open state so the field only exists
+          // while the user is actually searching. Complex-input-method
+          // composition (IME preedit) is not supported by this custom field.
           Loader {
             id: inputLoader
             anchors.left: searchGlyph.right
@@ -927,6 +1246,9 @@ Item {
                 else if (event.key === Qt.Key_PageDown) { root.select(10); event.accepted = true }
                 else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) { root.activate(); event.accepted = true }
                 else if (event.key === Qt.Key_Backspace || event.key === Qt.Key_Delete) { input.backspace(); event.accepted = true }
+                else if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_V) {
+                  root.pasteFromClipboard(); event.accepted = true
+                }
                 else if (event.text.length > 0 && event.text.charCodeAt(0) >= 0x20) { input.appendText(event.text); event.accepted = true }
               }
             }
@@ -1231,6 +1553,10 @@ Item {
                   if (root.daemonSetupState === "failed") {
                     return root.daemonSetupError !== "" ? root.daemonSetupError : "Setup failed"
                   }
+                  // The unit is installed but no socket is reachable: a
+                  // transient state (restarting, or systemd's restart
+                  // backoff). Do not invite a re-install during it.
+                  if (root.daemonUnitPresent) return "Installed — daemon starting…"
                   return "Not installed — click to set up"
                 }
                 textFormat: Text.PlainText
@@ -1250,6 +1576,61 @@ Item {
                   cursorShape: root.daemonSetupState === "running"
                     ? Qt.BusyCursor : Qt.PointingHandCursor
                   onClicked: root.runDaemonSetup()
+                }
+              }
+            }
+
+            // Restart the system daemon. pkexec-gated: the click raises the
+            // polkit dialog and restarts omavrythingd.service as root. Shown
+            // while the system daemon's socket is the connected one (the setup
+            // row above covers not-installed), and kept visible while a
+            // restart is in flight or failed, because a successful (or even
+            // failed) restart tears the socket down and would otherwise hide
+            // the state text the moment it mattered.
+            Item {
+              width: parent.width
+              height: root.rowHeight
+              visible: (root.daemonAvailable
+                         && root.socketPath === "/run/omavrything/omavrything.sock")
+                       || root.daemonRestartState !== "idle"
+
+              Text {
+                width: root.nameWidth
+                anchors.left: parent.left
+                anchors.verticalCenter: parent.verticalCenter
+                text: "Restart daemon"
+                color: root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+              }
+
+              Text {
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                text: {
+                  if (root.daemonRestartState === "running") return "Restarting…"
+                  if (root.daemonRestartState === "failed") {
+                    return root.daemonRestartError !== "" ? root.daemonRestartError : "Restart failed"
+                  }
+                  return "Click to restart — authentication required"
+                }
+                textFormat: Text.PlainText
+                color: root.foreground
+                opacity: {
+                  if (root.daemonRestartState === "running") return 0.6
+                  if (root.daemonRestartState === "failed") return 0.85
+                  return restartMouse.containsMouse ? 0.95 : 0.6
+                }
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+
+                MouseArea {
+                  id: restartMouse
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: root.daemonRestartState === "running"
+                    ? Qt.BusyCursor : Qt.PointingHandCursor
+                  onClicked: root.restartDaemon()
                 }
               }
             }

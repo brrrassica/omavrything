@@ -178,6 +178,19 @@ log level persist in the daemon's state config rather than the plugin's
 `shell.json` entry. The same panel lists detected volumes with mount/unmount
 actions.
 
+Two more daemon-management rows live there:
+
+- **System daemon** (visible while no daemon socket is reachable): runs the
+  privileged setup (`scripts/bootstrap.sh`, which escalates with `pkexec`).
+  While the unit is installed but the socket is merely unreachable — a
+  restart, or systemd's restart backoff — the row reads "Installed — daemon
+  starting…" instead of inviting a re-install.
+- **Restart daemon** (visible while the system daemon's socket is the
+  connected one): runs `pkexec systemctl restart omavrythingd.service` for
+  restarting after an upgrade or a wedged watcher without opening a terminal.
+  The row holds "Restarting…" until the socket is back (20 s watchdog), and a
+  dismissed authentication is reported as "Authentication dismissed".
+
 ## Daemon socket
 
 The overlay talks to the daemon over a Unix socket. It probes for the system

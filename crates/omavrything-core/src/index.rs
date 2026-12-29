@@ -974,21 +974,33 @@ fn hit_image(records: &[FileRecord], paths: &[u8], idx: u32) -> Hit {
 /// A full linear scan over `records`, skipping the indices in `skip`.
 ///
 /// Used to merge a [`DeltaIndex`]'s removals into a base-image scan: a removed
-/// base record is neither matched nor counted.
+/// base record is neither matched nor counted, and neither is a base record
+/// whose full path is `shadowed` by a live delta insert (issue 190 — the
+/// delta-insert-without-remove shape `apply_delta` defends).
 fn scan_image_filtered(
     records: &[FileRecord],
     paths: &[u8],
     q: &Query,
     want: usize,
     skip: &HashSet<u32>,
+    shadowed: &HashSet<Box<[u8]>>,
 ) -> (usize, TopN) {
     let mut top = TopN::new(want);
     let mut total = 0usize;
+    let mut path_buf: Vec<u8> = Vec::new();
     for (i, rec) in records.iter().enumerate() {
         if skip.contains(&(i as u32)) {
             continue;
         }
         if let Some(key) = match_record_original(records, paths, rec, q) {
+            if !shadowed.is_empty() {
+                path_buf.clear();
+                if write_full_path_bytes(rec, records, paths, &mut path_buf)
+                    && shadowed.contains(path_buf.as_slice())
+                {
+                    continue;
+                }
+            }
             total += 1;
             top.push(i as u32, key);
         }
@@ -1003,6 +1015,7 @@ fn scan_image_filtered_parallel(
     q: &Query,
     want: usize,
     skip: &HashSet<u32>,
+    shadowed: &HashSet<Box<[u8]>>,
 ) -> (usize, TopN) {
     records
         .par_chunks(PARALLEL_CHUNK)
@@ -1012,12 +1025,21 @@ fn scan_image_filtered_parallel(
             |(count, mut top), (chunk_i, chunk)| {
                 let base = chunk_i * PARALLEL_CHUNK;
                 let mut count = count;
+                let mut path_buf: Vec<u8> = Vec::new();
                 for (j, rec) in chunk.iter().enumerate() {
                     let i = (base + j) as u32;
                     if skip.contains(&i) {
                         continue;
                     }
                     if let Some(key) = match_record_original(records, paths, rec, q) {
+                        if !shadowed.is_empty() {
+                            path_buf.clear();
+                            if write_full_path_bytes(rec, records, paths, &mut path_buf)
+                                && shadowed.contains(path_buf.as_slice())
+                            {
+                                continue;
+                            }
+                        }
                         top.push(i, key);
                         count += 1;
                     }
@@ -1036,9 +1058,17 @@ fn scan_image_filtered_parallel(
 
 /// Search a base image merged with a [`DeltaIndex`] overlay.
 ///
-/// The base image is scanned (skipping removed records), the delta's inserts are
-/// scanned, and the two top-N sets are merged. Delta indices are shifted into
-/// the base's index space so a single collector can rank them together.
+/// The base image is scanned (skipping removed records AND base records
+/// shadowed by a live delta insert at the same full path), the delta's inserts
+/// are scanned, and the two top-N sets are merged. Delta indices are shifted
+/// into the base's index space so a single collector can rank them together.
+///
+/// The shadowing matters because a delta insert does not necessarily carry an
+/// explicit remove of the base record it replaces: [`Index::apply_delta`]
+/// defends the missing-remove shape by tombstoning whatever `find_bytes` turns
+/// up at the insert's path, so the merged owned index serves that path ONCE.
+/// A search that only skipped `delta.removes()` would serve the same path
+/// twice — once from the base, once from the delta (issue 190).
 pub fn search_image_with_delta(
     records: &[FileRecord],
     paths: &[u8],
@@ -1057,10 +1087,21 @@ pub fn search_image_with_delta(
     let want = result_window(limit, offset);
     let base_len = records.len() as u32;
 
+    // Full paths of the delta's LIVE inserts. A delta record is parentless and
+    // stores the full path (see DeltaIndex::insert), so its stored bytes are
+    // the same key form `write_full_path_bytes` produces for the base — the
+    // equivalence `apply_delta`'s find-by-path fallback already relies on.
+    let inserted_paths: HashSet<Box<[u8]>> = delta
+        .records()
+        .iter()
+        .filter(|rec| !rec.is_deleted())
+        .map(|rec| Box::from(stored_bytes(rec, delta.paths())))
+        .collect();
+
     let (base_total, base_top) = if records.len() >= PARALLEL_THRESHOLD {
-        scan_image_filtered_parallel(records, paths, &q, want, delta.removes())
+        scan_image_filtered_parallel(records, paths, &q, want, delta.removes(), &inserted_paths)
     } else {
-        scan_image_filtered(records, paths, &q, want, delta.removes())
+        scan_image_filtered(records, paths, &q, want, delta.removes(), &inserted_paths)
     };
     let (delta_total, delta_top) = scan_image(delta.records(), delta.paths(), &q, want);
 
@@ -2682,8 +2723,11 @@ impl Index {
 /// A bounded overlay of live updates applied on top of an evicted base image.
 ///
 /// While the base image is evicted, inotify events cannot be applied to it, so
-/// they accumulate here. A query merges the base image with the delta (see
-/// [`search_image_with_delta`]). When the delta grows past a threshold the
+/// they accumulate here. The daemon materializes the owned index by folding
+/// the delta in (see `Index::apply_delta`) once eviction/reload hands the
+/// base image back; `search_image_with_delta` exists for searching the base
+/// and delta WITHOUT folding — serving the merged view directly
+/// ([`search_image_with_delta`]). When the delta grows past a threshold the
 /// daemon folds it into a new snapshot and evicts again.
 ///
 /// Inserts store their **full path** as a parentless record, so the delta's
@@ -4540,6 +4584,41 @@ mod tests {
             assert_eq!(expected.total, got.total, "total mismatch for {q:?}");
             assert_eq!(expected.hits, got.hits, "hits mismatch for {q:?}");
         }
+    }
+
+    #[test]
+    fn delta_insert_without_remove_shadows_the_base_record() {
+        // Issue 190: a delta insert whose path already exists in the base
+        // image does not necessarily carry an explicit remove (apply_delta's
+        // find-by-path fallback is what tombstones the base record on fold).
+        // The search must serve the path ONCE — from the delta — like the
+        // merged owned index does.
+        let mut base = Index::new();
+        base.add_root(Path::new("/"), FsKind::Other);
+        base.insert(Path::new("/docs/readme.txt"), false, 7, 100);
+        base.set_candidate_enabled(false);
+        let bytes = crate::snapshot::encode(&base, &[]);
+        let image = crate::snapshot::IndexImage::from_bytes(&bytes).unwrap();
+
+        let mut delta = DeltaIndex::new();
+        // NO delta.remove(...) for the base record: the missing-remove shape.
+        delta.insert(Path::new("/docs/readme.txt"), false, false, 9, 200);
+        delta.insert(Path::new("/docs/other.txt"), false, false, 1, 300);
+
+        let got = search_image_with_delta(image.records(), image.paths(), &delta, "readme", 20, 0);
+        assert_eq!(got.total, 1, "base record shadowed by the delta insert must not be counted");
+        assert_eq!(got.hits.len(), 1);
+        assert_eq!(got.hits[0].path, "/docs/readme.txt");
+        // The served record is the delta's (the newer size), not the base's.
+        assert_eq!(got.hits[0].size, 9);
+
+        // Parity with the merged owned index.
+        let mut merged = base.clone();
+        merged.apply_delta(&delta);
+        merged.set_candidate_enabled(false);
+        let expected = merged.search("readme", 20, 0);
+        assert_eq!(expected.total, got.total);
+        assert_eq!(expected.hits, got.hits);
     }
 
     #[test]

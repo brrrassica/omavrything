@@ -171,6 +171,11 @@ rm -f /usr/share/man/man8/omavrythingd.8
 rm -rf /usr/share/omavrything
 rm -rf /usr/share/licenses/omavrything
 rm -rf /usr/share/doc/omavrything
+# The recorded install pins (the trust anchor every future upgrade verifies
+# against) must go too: a stray copy would silently block a later reinstall
+# after a deliberate re-pin, with the recorded digests no longer matching
+# anything (install.sh's upgrade check compares against this file).
+rm -rf /usr/lib/omavrything
 
 # 4. Remove the configuration unless asked to keep it.
 if [[ "$keep_config" == 1 ]]; then

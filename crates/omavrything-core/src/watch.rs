@@ -157,8 +157,23 @@ impl Watcher {
     }
 
     /// Directories that could not be watched (watch-limit exhaustion).
+    ///
+    /// The list is only appended to by a walk and reset by `clear_failed`
+    /// before the next FULL re-walk of the roots: every re-walk re-attempts
+    /// every watch, so keeping stale entries (directories whose watch later
+    /// succeeded, or duplicates from repeated re-walks) would grow the list
+    /// without bound over the daemon's lifetime and inflate the
+    /// `unwatched_dirs` status count.
     pub fn failed(&self) -> &[PathBuf] {
         &self.failed
+    }
+
+    /// Forget the recorded failures. Call before a full re-walk of the roots
+    /// (exclude changes, overflow recovery): that walk re-attempts every
+    /// watch, so the only accurate failure list is the one the walk itself
+    /// produces.
+    pub fn clear_failed(&mut self) {
+        self.failed.clear();
     }
 
     /// The number of directories currently watched.
@@ -275,6 +290,15 @@ impl Watcher {
 
     /// Translate one raw inotify event into zero or more [`FsEvent`]s.
     fn translate(&mut self, event: inotify::Event<&std::ffi::OsStr>, out: &mut Vec<FsEvent>) {
+        // The kernel's event queue overflowed (`IN_Q_OVERFLOW`): events were
+        // dropped. The event carries `wd == -1` and no name, so it maps to no
+        // watched directory, and no incremental replay can recover what was
+        // lost — surface it so the consumer rescans the roots (issue 189).
+        if event.mask.contains(EventMask::Q_OVERFLOW) {
+            out.push(FsEvent::Overflow);
+            return;
+        }
+
         // The watch was removed (e.g. the directory was deleted): forget it.
         if event.mask.contains(EventMask::IGNORED) {
             self.dirs.remove(&event.wd);
@@ -576,6 +600,44 @@ mod tests {
             1,
             "moved subtree watches must be forgotten, not leaked"
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn queue_overflow_becomes_an_overflow_event() {
+        // Regression (issue #189): `IN_Q_OVERFLOW` (delivered with `wd == -1`,
+        // which maps to no watched directory) must surface as
+        // `FsEvent::Overflow` for the consumer to rescan the roots, not be
+        // discarded by the wd lookup.
+        let base = std::env::temp_dir().join(format!(
+            "omavrything-watch-qoverflow-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let mut watcher = Watcher::new().unwrap();
+        watcher.watch_dir(&base).unwrap();
+        // A real descriptor is used as a stand-in: the overflow's own `wd`
+        // is -1 and `inotify::WatchDescriptor` cannot be constructed with it
+        // outside the inotify crate, but the handler never reads it.
+        let wd = watcher
+            .dirs
+            .iter()
+            .find(|(_, dir)| **dir == base)
+            .expect("base watch mapping missing")
+            .0
+            .clone();
+        let event = inotify::Event::<&std::ffi::OsStr> {
+            wd,
+            mask: EventMask::Q_OVERFLOW,
+            cookie: 0,
+            name: None,
+        };
+        let mut out = Vec::new();
+        watcher.translate(event, &mut out);
+        assert_eq!(out, vec![FsEvent::Overflow]);
 
         let _ = fs::remove_dir_all(&base);
     }

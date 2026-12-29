@@ -3,6 +3,11 @@
 set -euo pipefail
 
 pid="$(systemctl show -p MainPID --value omavrythingd)"
+if [[ -z "$pid" || "$pid" == "0" ]] || ! [[ "$pid" =~ ^[0-9]+$ ]]; then
+  echo "error: the omavrythingd service is not running (MainPID: '${pid:-unset}');" >&2
+  echo "       start it with: sudo systemctl start omavrythingd" >&2
+  exit 1
+fi
 echo "daemon pid: $pid"
 
 rss_kb() { awk '/VmRSS/{print $2}' "/proc/$pid/status"; }
@@ -12,8 +17,18 @@ echo "pass,owned_rss_mib,evicted_rss_mib,peak_rss_mib"
 
 for i in 1 2 3 4 5; do
   # Load: a mutation (rescan) materializes the owned index; wait until the
-  # daemon reports a resident index.
-  omavry rescan >/dev/null 2>&1
+  # daemon reports a resident index. The rescan needs the `control` polkit
+  # action — a non-interactive shell (or a dismissed prompt) is denied, and
+  # with `set -e` the failure must not die silently.
+  rescan_out="$(mktemp)"
+  if ! omavry rescan >"$rescan_out" 2>&1; then
+    echo "error: 'omavry rescan' failed (polkit action 'control' denied in a" >&2
+    echo "       non-interactive shell?):" >&2
+    sed 's/^/         /' "$rescan_out" >&2
+    rm -f "$rescan_out"
+    exit 1
+  fi
+  rm -f "$rescan_out"
   owned=""
   for _ in $(seq 1 60); do
     sleep 1

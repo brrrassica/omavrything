@@ -234,8 +234,17 @@ impl Manager {
             polkit::ACTION
         };
         authorize(&header, connection, action).await?;
-        self.config
-            .set(&key, &value)
+        // The persist inside `set` does blocking file I/O (write + fsync +
+        // rename) while holding the state-save mutex (issue 191). The async
+        // runtime has few workers shared with every other method, so run the
+        // set on the blocking pool: a slow fsync must not stall unrelated
+        // D-Bus calls.
+        let config = Arc::clone(&self.config);
+        let cfg_key = key.clone();
+        let cfg_value = value.clone();
+        tokio::task::spawn_blocking(move || config.set(&cfg_key, &cfg_value))
+            .await
+            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?
             .map_err(zbus::fdo::Error::InvalidArgs)?;
         // Changing the excludes changes what should be indexed; reconcile now so
         // newly excluded paths stop being served without waiting for the next
@@ -451,10 +460,16 @@ impl Manager {
             // the generic branch below.
             match partition_uuid.as_deref() {
                 Some(uuid) => {
-                    if let Err(e) = self
-                        .config
-                        .remember_volume(&device.to_string_lossy(), Some(uuid))
-                    {
+                    // Persist on the blocking pool (issue 191).
+                    let config = Arc::clone(&self.config);
+                    let vol = device.to_string_lossy().into_owned();
+                    let uuid = uuid.to_string();
+                    let saved = tokio::task::spawn_blocking(move || {
+                        config.remember_volume(&vol, Some(&uuid))
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()));
+                    if let Err(e) = saved {
                         warn!(device = %device.display(), error = %e, "failed to persist remembered volume");
                     }
                 }
@@ -498,10 +513,15 @@ impl Manager {
             .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
         match uuid.as_deref() {
             Some(uuid) => {
-                if let Err(e) = self
-                    .config
-                    .remember_volume(&device.to_string_lossy(), Some(uuid))
-                {
+                // Persist on the blocking pool (issue 191).
+                let config = Arc::clone(&self.config);
+                let vol = device.to_string_lossy().into_owned();
+                let uuid = uuid.to_string();
+                let saved =
+                    tokio::task::spawn_blocking(move || config.remember_volume(&vol, Some(&uuid)))
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()));
+                if let Err(e) = saved {
                     warn!(device = %device.display(), error = %e, "failed to persist remembered volume");
                 }
             }
@@ -571,10 +591,15 @@ impl Manager {
 
         let entries = self.index.len() as u64;
         let _ = self.events.send(IndexEvent::Changed { entries });
-        if let Err(e) = self
-            .config
-            .remember_volume(&device.to_string_lossy(), Some(uuid.as_str()))
-        {
+        // Persist on the blocking pool (issue 191).
+        let config = Arc::clone(&self.config);
+        let vol = device.clone();
+        let saved = tokio::task::spawn_blocking(move || {
+            config.remember_volume(&vol.to_string_lossy(), Some(uuid.as_str()))
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+        if let Err(e) = saved {
             warn!(device = %device.display(), error = %e, "failed to persist remembered volume");
         }
         Ok(mount_point.display().to_string())
@@ -603,11 +628,21 @@ impl Manager {
         self.index
             .with_index_mut(|idx| idx.remove_root(&mount_point));
         self.index.touch();
-        let mut ownership = ntfs::MountOwnership::load(ntfs::default_ownership_path());
-        if ownership.forget(&mount_point) {
-            if let Err(e) = ownership.save() {
-                warn!(mount_point = %mount_point.display(), error = %e, "failed to persist mount ownership");
+        // The ownership file save does blocking file I/O (issue 191); run it
+        // on the blocking pool like the config persists.
+        let save_point = mount_point.clone();
+        let saved: Result<(), String> = tokio::task::spawn_blocking(move || {
+            let mut ownership = ntfs::MountOwnership::load(ntfs::default_ownership_path());
+            if ownership.forget(&save_point) {
+                ownership.save().map_err(|e| e.to_string())
+            } else {
+                Ok(())
             }
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+        if let Err(e) = saved {
+            warn!(mount_point = %mount_point.display(), error = %e, "failed to persist mount ownership");
         }
         // The stable UUID is resolved so both the legacy device-path entry and
         // the `uuid=` entry are forgotten (marketplace finding, 2026-12-04).
@@ -615,10 +650,14 @@ impl Manager {
         let uuid = tokio::task::spawn_blocking(move || volumes::uuid_for_device(&probe))
             .await
             .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
-        if let Err(e) = self
-            .config
-            .forget_volume(&device.to_string_lossy(), uuid.as_deref())
-        {
+        // Persist on the blocking pool (issue 191).
+        let config = Arc::clone(&self.config);
+        let vol = device.to_string_lossy().into_owned();
+        let forgotten =
+            tokio::task::spawn_blocking(move || config.forget_volume(&vol, uuid.as_deref()))
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+        if let Err(e) = forgotten {
             warn!(device = %device.display(), error = %e, "failed to persist forgotten volume");
         }
         let entries = self.index.len() as u64;
@@ -670,14 +709,18 @@ async fn run_rescan(
         entries: 0,
         errors: 0,
     });
-    // A3: supersede any running scan before starting this one.
-    config.bump_scan_generation();
+    // A3: supersede any running scan before starting this one. The captured
+    // generation decides at exit whether this scan still owns the status
+    // flag and the error bookkeeping (a superseded scan exiting later must
+    // not clear `scanning` while the newer walk runs, nor wipe its error
+    // sample).
+    let generation = config.bump_scan_generation();
     config.set_scanning(true);
 
     let root = root.to_string();
     let task_index = Arc::clone(&index);
     let task_config = Arc::clone(&config);
-    let (added, errors) = tokio::task::spawn_blocking(move || {
+    let added = tokio::task::spawn_blocking(move || {
         let scan = task_config.scan();
         // A3: this walk stops promptly on shutdown or when a newer rescan
         // supersedes it.
@@ -702,20 +745,39 @@ async fn run_rescan(
             plan_rescan_cancellable(&sub, Some(&cancel))
         };
         if cancel.cancelled() {
-            // Superseded or shutting down: discard the partial plan.
-            return (0u64, 0u64);
+            // Superseded or shutting down: discard the partial plan. The
+            // caller tells the user via the returned error; the error
+            // bookkeeping stays with whichever scan is still current.
+            return Err(zbus::fdo::Error::Failed(
+                "rescan superseded or daemon shutting down".into(),
+            ));
         }
         let report = task_index.with_index_mut(|idx| apply_rescan(idx, plan));
         task_config.set_last_scan_errors(report.errors, report.error_paths.clone());
-        (report.entries as u64, report.errors as u64)
+        Ok((report.entries as u64, report.errors as u64))
     })
     .await
-    .unwrap_or((0, 0));
+    // A panic inside the blocking task (JoinError) must not be reported as a
+    // successful "0 entries added": the caller would conclude the index is
+    // reconciled when it may not be. Surface it as a D-Bus error.
+    .unwrap_or_else(|join_err| {
+        error!(error = %join_err, "rescan task panicked");
+        Err(zbus::fdo::Error::Failed("rescan task panicked".into()))
+    });
 
-    config.set_scanning(false);
+    // Only the scan that is STILL the current generation owns the flag: a
+    // superseded scan exiting late must not report scanning=false while the
+    // newer walk is still running.
+    if config.generation_cell().load(std::sync::atomic::Ordering::Relaxed) == generation {
+        config.set_scanning(false);
+    }
     // A rescan is user-driven (the control interface or a volume mount), so it
     // counts as activity and restarts the idle-eviction timer.
     index.touch();
+    if let Err(err) = &added {
+        return Err(err.clone());
+    }
+    let (added, errors) = added.unwrap();
     let entries = index.len() as u64;
     let _ = events.send(IndexEvent::ScanProgress {
         phase: "done".into(),
