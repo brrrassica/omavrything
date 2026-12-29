@@ -107,9 +107,9 @@ reads NTFS partitions from the MFT on the block device.
 
 **Nothing is sent anywhere.** The UI talks to the daemon over a local Unix socket
 (`/run/omavrything/omavrything.sock` for the system service, or
-`$XDG_RUNTIME_DIR/omavrything.sock` for a user-run daemon — falling back to
-`/tmp/omavrything.sock` when `XDG_RUNTIME_DIR` is unset). There is no network
-client and no telemetry.
+`$XDG_RUNTIME_DIR/omavrything.sock` for a user-run daemon — the daemon refuses
+to bind anywhere world-writable, so there is no `/tmp` fallback). There is no
+network client and no telemetry.
 
 ## Memory
 

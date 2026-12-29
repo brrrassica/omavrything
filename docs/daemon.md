@@ -37,9 +37,9 @@ mtime require one `stat` per file. `--no-metadata` skips that stat for files
 faster but leaves `size`/`mtime` at zero in results.
 
 The socket defaults to `/run/omavrything/omavrything.sock` when running as root
-and `$XDG_RUNTIME_DIR/omavrything.sock` (falling back to
-`/tmp/omavrything.sock`) otherwise. The system service fixes the system path on
-its command line. The socket is created mode `0660`, group `omavrything`. Every
+and `$XDG_RUNTIME_DIR/omavrything.sock` otherwise. The system service fixes the
+system path on its command line. The socket is created mode `0660`, group
+`omavrything`. Every
 connection is checked with `SO_PEERCRED`: root, the daemon's own uid, and
 members of the `omavrything` group are allowed. A single
 daemon per socket is enforced with an exclusive `flock` on `<socket>.lock`, so a

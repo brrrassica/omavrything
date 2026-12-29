@@ -39,13 +39,15 @@ allowed to connect.
 
 2. **Which socket is it using?** The system service uses
    `/run/omavrything/omavrything.sock`; a user-run daemon uses
-   `$XDG_RUNTIME_DIR/omavrything.sock` (falling back to `/tmp/omavrything.sock`).
-   A user-run daemon and the system service do **not** share a socket, so a
+   `$XDG_RUNTIME_DIR/omavrything.sock` — and refuses to start without it (a
+   world-writable directory like `/tmp` is rejected as a socket location, a
+   2026-12-04 marketplace finding, so there is no `/tmp` fallback). A
+   user-run daemon and the system service do **not** share a socket, so a
    client pointed at one will not see the other.
 
    ```sh
    ls -l /run/omavrything/omavrything.sock
-   ls -l "${XDG_RUNTIME_DIR:-/tmp}/omavrything.sock"
+   ls -l "${XDG_RUNTIME_DIR:?set XDG_RUNTIME_DIR}/omavrything.sock"
    ```
 
 3. **Socket permissions.** The socket is created mode `0660`, group
