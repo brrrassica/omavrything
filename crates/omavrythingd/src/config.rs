@@ -306,40 +306,52 @@ impl SharedConfig {
 
     /// Apply a configuration change and persist it. Returns an error for
     /// unknown keys or invalid values.
+    ///
+    /// Every arm parses/validates first, then persists, then applies — in that
+    /// order (the issue-146 rule `remember_volume` follows). A failed save
+    /// (disk full, read-only state dir) must not leave the daemon behaving by
+    /// a value that a restart would undo: memory and disk must not diverge.
     pub fn set(&self, key: &str, value: &str) -> Result<(), String> {
         match key {
             "excludes" => {
-                let mut scan = self.scan.write().unwrap_or_else(|e| e.into_inner());
-                scan.excludes = value
+                let parsed: Vec<String> = value
                     .split(',')
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .collect();
+                self.persist(key, value)?;
+                let mut scan = self.scan.write().unwrap_or_else(|e| e.into_inner());
+                scan.excludes = parsed;
             }
             "scan_interval" => {
                 let v: u64 = value
                     .parse()
                     .map_err(|_| format!("invalid scan_interval: {value}"))?;
+                self.persist(key, value)?;
                 self.scan_interval.store(v, Ordering::Relaxed);
             }
             "snapshot_interval" => {
                 let v: u64 = value
                     .parse()
                     .map_err(|_| format!("invalid snapshot_interval: {value}"))?;
+                self.persist(key, value)?;
                 self.snapshot_interval.store(v, Ordering::Relaxed);
             }
             "evict_idle_secs" => {
                 let v: u64 = value
                     .parse()
                     .map_err(|_| format!("invalid evict_idle_secs: {value}"))?;
+                self.persist(key, value)?;
                 self.evict_idle_secs.store(v, Ordering::Relaxed);
             }
             "ntfs" => {
                 let v = parse_bool(value)?;
+                self.persist(key, value)?;
                 self.ntfs.store(v, Ordering::Relaxed);
             }
             "log_level" => {
                 let level: LogLevel = value.parse()?;
+                self.persist(key, value)?;
                 *self.log_level.write().unwrap_or_else(|e| e.into_inner()) = level;
                 logging::set_level(level);
             }
@@ -350,11 +362,13 @@ impl SharedConfig {
                 if !(0.0..=1.0).contains(&v) {
                     return Err(format!("background_opacity out of range: {v}"));
                 }
+                self.persist(key, value)?;
                 self.background_opacity
                     .store(v.to_bits(), Ordering::Relaxed);
             }
             "candidate_index" => {
                 let v = parse_bool(value)?;
+                self.persist(key, value)?;
                 self.candidate_index.store(v, Ordering::Relaxed);
             }
             "ntfs_remount_readonly" => {
@@ -363,6 +377,7 @@ impl SharedConfig {
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .collect();
+                self.persist(key, value)?;
                 *self
                     .ntfs_remount_readonly
                     .write()
@@ -370,7 +385,7 @@ impl SharedConfig {
             }
             other => return Err(format!("unknown config key: {other}")),
         }
-        self.persist(key, value)
+        Ok(())
     }
 
     /// Record the change in the state config and write it to disk.
