@@ -890,6 +890,13 @@ fn run_watcher(
                     );
                 }
             }
+            // Publish unconditionally: the re-walk re-attempted every watch,
+            // so the failure set may have changed without growing (a healed
+            // subtree plus a new failure nets to the same count) — the
+            // growth-gated publish below would then leave unwatched_dirs and
+            // the targeted-rescan list stale.
+            config.set_unwatched(watcher.failed().to_vec());
+            reported_failed = watcher.failed().len();
             known_excludes = excludes;
         }
         // Roots added after startup (D-Bus mounts, remembered volumes, NTFS
@@ -944,11 +951,14 @@ fn run_watcher(
                                 warn!(path = %path.display(), error = %err, "watch failed after overflow rescan");
                             }
                         }
-                        let failed = watcher.failed().len();
-                        if failed > reported_failed {
-                            config.set_unwatched(watcher.failed().to_vec());
-                            reported_failed = failed;
-                        }
+                        // Publish unconditionally: the re-walk re-attempted
+                        // every watch, so the failure SET may have changed
+                        // without growing (a stale entry healed, a new one
+                        // appeared) — count-gating would leave
+                        // unwatched_dirs and the scheduler's targeted-rescan
+                        // list pointing at the wrong subtrees.
+                        config.set_unwatched(watcher.failed().to_vec());
+                        reported_failed = watcher.failed().len();
                     } else {
                         warn!(
                             cooldown_secs = OVERFLOW_RESCAN_COOLDOWN.as_secs(),

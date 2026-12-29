@@ -178,9 +178,9 @@ fn search(query: &str, json: bool) -> i32 {
     // The retry window elapsed while the index was still materializing
     // (evicted). Printing "0 of 0 result(s)" would present an empty page as a
     // final answer — indistinguishable from "no matches". Say so and fail
-    // instead. (JSON consumers read `state: "loading"` themselves; this is
-    // the human-output path only.)
-    if response.is_loading() {
+    // instead — HUMAN output only: JSON consumers read `state: "loading"`
+    // from the body themselves, and refusing to print it would break them.
+    if !json && response.is_loading() {
         eprintln!("index is reloading (evicted); try again shortly");
         return 1;
     }
