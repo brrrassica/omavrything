@@ -88,11 +88,26 @@ if [[ "$conflicts" -ne 0 ]]; then
 fi
 
 added=0
-for entry in "${pending[@]}"; do
-  printf '%s\n' "$entry" >> "$dst"
-  echo "added  ${entry#*  }  ${entry%% *}"
-  added=$((added + 1))
-done
+# Collect first, write once: the pin file is a trust anchor that must be
+# "either fully consistent or untouched" (see the validation note above), and
+# a series of `>>` appends interrupted mid-loop (or a full disk) would leave a
+# partially merged one. Append the new entries to a COPY of the committed file
+# and rename it into place, like the archive-inputs write below.
+if [[ "${#pending[@]}" -gt 0 ]]; then
+  dst_tmp="$(mktemp "${dst}.XXXXXX")"
+  trap 'rm -f "$dst_tmp"' EXIT
+  cp "$dst" "$dst_tmp"
+  for entry in "${pending[@]}"; do
+    printf '%s\n' "$entry" >> "$dst_tmp"
+    echo "added  ${entry#*  }  ${entry%% *}"
+    added=$((added + 1))
+  done
+  chmod --reference="$dst" "$dst_tmp"
+  mv -f "$dst_tmp" "$dst"
+  trap - EXIT
+else
+  : # nothing to write; the file is untouched
+fi
 
 # Pin the archive-input fingerprint alongside the artifact digests. This is what
 # lets a later run detect that a file *inside* the archive changed after the pin
