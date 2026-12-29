@@ -99,16 +99,46 @@ fi
 # --- Socket -----------------------------------------------------------------
 sock=/run/omavrything/omavrything.sock
 if [[ -S "$sock" ]]; then
+  mode="$(stat -c '%a' "$sock" 2>/dev/null || true)"
+  owner="$(stat -c '%U:%G' "$sock" 2>/dev/null || true)"
   perms="$(stat -c '%A %U:%G' "$sock" 2>/dev/null || true)"
-  ok "socket present: $sock ($perms)"
+  # A socket that is world-writable or root-owned-but-not-group-locked defeats
+  # the access model (the group + ACL are what gate access); ci-smoke asserts
+  # 660 omavrything:omavrything, so the doctor should too.
+  if [[ "$mode" == "660" && "$owner" == "omavrything:omavrything" ]]; then
+    ok "socket present: $sock ($perms)"
+  else
+    bad "socket present but has unexpected mode/owner: $perms (expected 660 omavrything:omavrything)"
+    info "recreate it by restarting the daemon: sudo systemctl restart omavrythingd"
+  fi
 else
   warn "socket not present: $sock"
   info "the daemon creates it on start; is omavrythingd running?"
 fi
 
+# --- Version drift ----------------------------------------------------------
+# The exact drift the release pins and bootstrap's marker guard against, seen
+# from the installed host: a plugin updated by the marketplace while the daemon
+# (a system package) stayed behind — or vice versa — is the classic cause of a
+# 'Search daemon unavailable' or protocol-mismatch report.
+target_user="${SUDO_USER:-${USER:-}}"
+plugin_version=""
+if [[ -n "$target_user" && "$target_user" != "root" ]]; then
+  plugin_manifest="$(getent passwd "$target_user" | cut -d: -f6)/.config/omarchy/plugins/tech.alatcerdas.omavrything/manifest.json"
+  [[ -f "$plugin_manifest" ]] && plugin_version="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$plugin_manifest" | head -n1)"
+fi
+daemon_version="$(/usr/bin/omavrythingd --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1 || true)"
+if [[ -n "$plugin_version" && -n "$daemon_version" ]]; then
+  if [[ "$plugin_version" == "$daemon_version" ]]; then
+    ok "plugin and daemon versions agree ($daemon_version)"
+  else
+    warn "plugin version ($plugin_version) differs from daemon version ($daemon_version)"
+    info "re-run the system-daemon setup from the settings panel, or: sudo scripts/install.sh"
+  fi
+fi
+
 # --- Socket group membership ------------------------------------------------
 # The invoking user must be in the omavrything group to reach the system socket.
-target_user="${SUDO_USER:-${USER:-}}"
 if [[ -n "$target_user" && "$target_user" != "root" ]]; then
   if id -nG "$target_user" 2>/dev/null | tr ' ' '\n' | grep -qx omavrything; then
     ok "$target_user is in the omavrything group"
