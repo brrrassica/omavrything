@@ -961,51 +961,80 @@ pub fn run(
     };
 
     runtime.block_on(async move {
-        let connection = match zbus::Connection::system().await {
-            Ok(connection) => connection,
-            Err(e) => {
-                warn!(error = %e, "dbus: cannot connect to the system bus");
-                return;
-            }
-        };
-
-        let manager = Manager::new(index, config, started, event_tx, policy);
-        if let Err(e) = connection.object_server().at(OBJECT_PATH, manager).await {
-            error!(error = %e, "dbus: failed to register object");
-            return;
-        }
-        if let Err(e) = connection.request_name(SERVICE_NAME).await {
-            error!(service = SERVICE_NAME, error = %e, "dbus: failed to request name");
-            return;
-        }
-        info!(service = SERVICE_NAME, path = OBJECT_PATH, "dbus: serving");
-
-        let iface = match connection
-            .object_server()
-            .interface::<_, Manager>(OBJECT_PATH)
-            .await
-        {
-            Ok(iface) => iface,
-            Err(e) => {
-                error!(error = %e, "dbus: interface lookup failed");
-                return;
-            }
-        };
-
-        while let Some(event) = events.recv().await {
-            match event {
-                IndexEvent::Changed { entries } => {
-                    let _ = Manager::index_changed(iface.signal_emitter(), entries).await;
+        // The bus can be absent at boot (ordering) or mid-flight (a dbus or
+        // polkit package update restarts the broker and tears the connection
+        // down with it — a fresh daemon then stayed bus-less until a manual
+        // `systemctl restart omavrythingd`). Retry connect → register →
+        // request_name until it succeeds or the daemon shuts down; the socket
+        // search path is unaffected meanwhile.
+        loop {
+            let connection = match zbus::Connection::system().await {
+                Ok(connection) => connection,
+                Err(e) => {
+                    warn!(error = %e, "dbus: cannot connect to the system bus");
+                    if config.shutting_down() {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                    continue;
                 }
-                IndexEvent::ScanProgress {
-                    phase,
-                    entries,
-                    errors,
-                } => {
-                    let _ = Manager::scan_progress(iface.signal_emitter(), phase, entries, errors)
-                        .await;
+            };
+
+            let manager = Manager::new(
+                Arc::clone(&index),
+                Arc::clone(&config),
+                started,
+                event_tx.clone(),
+                Arc::clone(&policy),
+            );
+            if let Err(e) = connection.object_server().at(OBJECT_PATH, manager).await {
+                error!(error = %e, "dbus: failed to register object");
+                if config.shutting_down() {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                continue;
+            }
+            if let Err(e) = connection.request_name(SERVICE_NAME).await {
+                error!(service = SERVICE_NAME, error = %e, "dbus: failed to request name");
+                if config.shutting_down() {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                continue;
+            }
+            info!(service = SERVICE_NAME, path = OBJECT_PATH, "dbus: serving");
+
+            let iface = match connection
+                .object_server()
+                .interface::<_, Manager>(OBJECT_PATH)
+                .await
+            {
+                Ok(iface) => iface,
+                Err(e) => {
+                    error!(error = %e, "dbus: interface lookup failed");
+                    return;
+                }
+            };
+
+            while let Some(event) = events.recv().await {
+                match event {
+                    IndexEvent::Changed { entries } => {
+                        let _ = Manager::index_changed(iface.signal_emitter(), entries).await;
+                    }
+                    IndexEvent::ScanProgress {
+                        phase,
+                        entries,
+                        errors,
+                    } => {
+                        let _ =
+                            Manager::scan_progress(iface.signal_emitter(), phase, entries, errors)
+                                .await;
+                    }
                 }
             }
+            // The events channel closed (shutdown): done, do not reconnect.
+            return;
         }
     });
 }

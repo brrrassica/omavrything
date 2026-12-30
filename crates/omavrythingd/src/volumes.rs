@@ -577,6 +577,16 @@ pub fn existing_mount_point(device: &Path) -> Option<PathBuf> {
 pub fn unmount(device: &Path, mount_point: &Path) -> Result<(), String> {
     let private = mount_point.starts_with(crate::ntfs::PRIVATE_MOUNT_ROOT);
     let mount_point_str = mount_point.to_string_lossy();
+    // Success is keyed on THIS mount point being gone, not on the device
+    // vanishing from the mount table: a device legitimately mounted at two
+    // points made a successful unmount report failure (the other mount kept
+    // the device "present").
+    let gone = |point: &Path| {
+        mounts::read_mounts()
+            .unwrap_or_default()
+            .iter()
+            .all(|m| m.mount_point != point)
+    };
     if private {
         for _ in 0..3 {
             let ok = crate::ntfs::run_command_timeout(
@@ -586,7 +596,7 @@ pub fn unmount(device: &Path, mount_point: &Path) -> Result<(), String> {
             )
             .map(|s| s.status.success())
             .unwrap_or(false);
-            if ok && existing_mount_point(device).is_none() {
+            if ok && gone(mount_point) {
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(200));
@@ -618,10 +628,10 @@ pub fn unmount(device: &Path, mount_point: &Path) -> Result<(), String> {
             crate::ntfs::UNMOUNT_TIMEOUT,
         );
     }
-    if existing_mount_point(device).is_some() {
-        Err(format!("could not unmount {}", mount_point.display()))
-    } else {
+    if gone(mount_point) {
         Ok(())
+    } else {
+        Err(format!("could not unmount {}", mount_point.display()))
     }
 }
 

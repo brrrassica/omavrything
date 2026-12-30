@@ -132,9 +132,12 @@ network client and no telemetry.
 ## Memory
 
 The daemon keeps the index in RAM so searches are instant — roughly 70 bytes
-per indexed file (≈210 MB for 3 M files; see
+per indexed file for the index itself (≈210 MB for 3 M files; see
 [`docs/memory-optimization.md`](docs/memory-optimization.md) for the
-breakdown), bounded by the unit's `MemoryHigh=3G`. An **optional,
+breakdown), plus the optional n-gram candidate index when enabled: measured
+live on a 7.1 M-entry deployment, ≈126 B/entry total (≈223 B/entry including
+allocator capacity headroom). Bounded by the unit's `MemoryHigh=4G` /
+`MemoryMax=5G`. An **optional,
 experimental** idle-eviction feature can release that memory when the desktop is
 idle: it writes the index to a memory-mapped snapshot and drops the in-memory
 copy, and the next query reloads it. It is **disabled by default**

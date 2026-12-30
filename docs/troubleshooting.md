@@ -403,7 +403,8 @@ never becomes available.
   lock is blocking a user-run daemon; remove it with `sudo` (see above). The
   system service uses `/run/omavrything` and `/var/lib/omavrything`, created by
   the installer and the tmpfiles.d drop-in (not `RuntimeDirectory=`/
-  `StateDirectory=`, which would give the service its own mount namespace).
+  `StateDirectory=` — their stop-time cleanup must not interact with the live
+  NTFS mounts under `/run/omavrything/ntfs`).
 - **Config rejected.** Unknown keys in `/etc/omavrything/config.toml` are
   rejected so a typo is reported rather than silently ignored. The error names
   the offending key. See [`daemon.md`](daemon.md#configuration-file) for the

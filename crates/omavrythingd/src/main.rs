@@ -1125,9 +1125,16 @@ fn run_scheduler(
         }
         scheduler.set_interval(Duration::from_secs(interval));
         // The login1 hint is a secondary signal: when unavailable it does not
-        // veto a rescan.
-        let login1_idle = rt.as_ref().and_then(login1_idle_hint).unwrap_or(true);
-        let idle = monitor.is_idle() && login1_idle;
+        // veto a rescan. Only queried when the LOCAL monitor already says
+        // idle — the hint cannot change the outcome otherwise, and asking it
+        // anyway meant opening a fresh system-bus connection every 5 s poll.
+        let monitor_idle = monitor.is_idle();
+        let login1_idle = if monitor_idle {
+            rt.as_ref().and_then(login1_idle_hint).unwrap_or(true)
+        } else {
+            true
+        };
+        let idle = monitor_idle && login1_idle;
         if scheduler.should_rescan(Instant::now(), idle) {
             info!("idle: rescanning roots");
             rescan_roots(&index, &config, &events);

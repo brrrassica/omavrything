@@ -387,8 +387,9 @@ if ! systemd-sysusers; then
   die "systemd-sysusers failed; the omavrything user/group was not created"
 fi
 # Create /run/omavrything and /var/lib/omavrything now (the unit no longer uses
-# RuntimeDirectory=/StateDirectory=, which would give the service its own mount
-# namespace and hide its NTFS mounts from the desktop); tmpfiles.d recreates
+# RuntimeDirectory=/StateDirectory=: those options' stop-time cleanup must not
+# interact with the live read-only NTFS mounts under /run/omavrything/ntfs);
+# tmpfiles.d recreates
 # them on every boot. /var/lib/omavrything holds the index snapshot and the
 # state config, so the daemon (running as `omavrything`) can write both.
 if ! systemd-tmpfiles --create /usr/lib/tmpfiles.d/omavrything.conf; then

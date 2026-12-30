@@ -47,7 +47,7 @@ The UX is openly inspired by [Voidtools' Everything](https://www.voidtools.com/)
 <div class="card"><span class="ico">🔒</span><h3>Least privilege</h3><p>The daemon runs as a dedicated <code>omavrything</code> user holding only the minimal capability set it needs — not full root.</p></div>
 <div class="card"><span class="ico">📴</span><h3>Local only</h3><p>There is no network client in the daemon and no telemetry. The UI talks to it over a local Unix socket.</p></div>
 <div class="card"><span class="ico">🪫</span><h3>Degraded, not silent</h3><p>Without the daemon the bar and overlay still open and say the index is unavailable, instead of quietly doing nothing.</p></div>
-<div class="card"><span class="ico">🧠</span><h3>Memory-capped</h3><p>The index is engineered to stay inside a fixed memory ceiling — roughly 70&nbsp;B per indexed file (≈210&nbsp;MB for 3&nbsp;M files), bounded by the unit's <code>MemoryHigh=3G</code>. See the <a href="docs/memory-optimization.html">memory notes</a>.</p></div>
+<div class="card"><span class="ico">🧠</span><h3>Memory-capped</h3><p>The index is engineered to stay inside a fixed memory ceiling — roughly 70&nbsp;B per indexed file for the index itself (plus the optional candidate index; ≈126&nbsp;B/entry measured live on a 7.1&nbsp;M-entry deployment), bounded by the unit's <code>MemoryHigh=4G</code>. See the <a href="docs/memory-optimization.html">memory notes</a>.</p></div>
 </div>
 
 ## Install
