@@ -123,3 +123,27 @@ EOF
 fi
 
 echo "All ${version} artifacts match the committed pin."
+
+# The INVERSE check (audit): the artifact list above is derived FROM the pin
+# file, so a zip that was built but never pinned would be silently skipped —
+# and the release workflow publishes every dist/*.zip. Every zip the build
+# produced for this version must have a pin entry, or the release must not
+# ship it.
+if compgen -G "$dist/omavrything-${version_re}-*.zip" >/dev/null; then
+  unpinned=0
+  for zip_path in "$dist"/omavrything-${version_re}-*.zip; do
+    zip_name="$(basename "$zip_path")"
+    if [[ -z "$(lookup_pin "$zip_name" || true)" ]]; then
+      echo "FAIL $zip_name" >&2
+      echo "  built in dist/ but has no pin entry: it would be published unverified" >&2
+      unpinned=1
+      fail=1
+    fi
+  done
+  if [[ "$unpinned" -eq 0 ]]; then
+    echo "Every built zip has a pin entry."
+  fi
+fi
+
+# The inverse check above only sets `fail`; the gate must actually fail on it.
+[[ "$fail" -eq 0 ]] || exit 1

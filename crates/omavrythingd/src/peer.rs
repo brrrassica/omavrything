@@ -153,7 +153,9 @@ pub fn uid_in_group(uid: libc::uid_t, gid: libc::gid_t) -> bool {
 
 /// Whether the peer may use the socket: root, the daemon's own uid, or a member
 /// of the `omavrything` group. When the group does not exist, the socket's file
-/// permissions are the only gate.
+/// permissions are the only gate — and `prepare_socket` makes them 0600 on
+/// that path (owner-only), so "everyone the kernel admits" means the owner
+/// (plus root, who bypasses DAC anyway).
 pub fn peer_allowed(cred: &PeerCred, group: Option<libc::gid_t>) -> bool {
     if cred.uid == 0 || cred.uid == omavrything_core::sys::current_uid() {
         return true;

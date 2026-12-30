@@ -78,8 +78,10 @@ sudo mkdir -p /home/github-runner/ci-selfhost-cache/{pacman-pkg,locks,cargo}
 docker pull archlinux@sha256:996c3a1d6b0d87b01242f6fcd8cfa3ad3eece1a67ab5c8f108e20af1d7b97bdd
 ```
 
-The workflow ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)) has seven
-job roles (the three cargo-compiling ones in two runner variants):
+The workflow ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)) has ten
+job roles (the three cargo-compiling ones in two runner variants; the
+checksums-superset pinning job is described in the release-pinning section
+below):
 
 - **build** — `cargo fmt --check`, `cargo clippy -D warnings`, and `cargo test`
   (debug and release). A separate `cargo build` was dropped: `cargo test`
@@ -88,6 +90,9 @@ job roles (the three cargo-compiling ones in two runner variants):
   (`qt6-declarative`). The omarchy shell modules are absent in the container, so
   the `qs.*` imports are reported as warnings; the job still catches QML syntax
   and semantic errors.
+- **cross-check** — `cargo check --target aarch64-unknown-linux-gnu` in the
+  pinned cross container, so an aarch64-only break is caught on every push
+  (issue #169).
 - **fuzz** — a short `cargo-fuzz` smoke session of the snapshot and protocol
   targets (nightly toolchain).
 - **audit** — `cargo audit` for dependency advisories. This job runs on the
@@ -97,6 +102,9 @@ job roles (the three cargo-compiling ones in two runner variants):
   uninstall inside the Arch container.
 - **bench** — `scripts/benchmark.sh --quick --hermetic --budgets` checks the
   hermetic p50/p95 and cold-scan throughput against the performance budgets.
+- **test-arm64** — the native arm64 CI job; dispatched only when the
+  `ARM64_RUNNER` repository variable is `ready` (a Raspberry Pi 4 runner —
+  setup in [docs/arm64-ci.md](arm64-ci.md)).
 - **package** — builds the release archive with `scripts/package-release.sh` and
   uploads it as a build artifact, so a broken release is caught before a tag.
   The archive is reproducible: `package-release.sh` normalises entry timestamps,

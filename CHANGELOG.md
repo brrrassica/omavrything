@@ -4,6 +4,132 @@ Notable changes to `omavrything`. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] — 2026-12-30
+
+### Fixed
+
+The first full self-audit cycle (three passes: component review, diff/security
+review, and a dedicated D-Bus/cross-system/authorization pass), plus the seven
+findings it left open as issues (#196, #199–204) — all fixed in this release.
+Unlike the earlier audit commits, several of these change behavior or the
+D-Bus protocol where the fix requires it (typed error names, re-authorization,
+mount-root exclusion); each is listed below.
+
+- **Installer trust path** (#196-class): `install.sh`'s upgrade anchor no
+  longer refuses every archive-to-archive upgrade (the filtered embedded pin
+  file carries only the current release's entries; an absent name is normal
+  rotation, a changed digest still dies); the installer's documented flow and
+  its first-install residual risk (including the append-a-new-pin route) are
+  now in `docs/install.md`.
+- **Packaging gate**: `verify-release-pin.sh`'s inverse check (a zip built but
+  never pinned) now actually fails the gate; `restart-all.sh`'s staged-swap
+  refresh no longer aborts on every run (missing `mkdir`); `bootstrap.sh`
+  logs "reinstalling (--force)" instead of "differs" on the documented update
+  path.
+- **Shell plugin**: the version footer no longer permanently read "Daemon
+  unavailable" while the daemon was up (`exited` fires before
+  `runningChanged`; the fix stops `daemonVersionProc` from wiping a successful
+  fetch — version-drift detection works again); crash-revive probing now
+  outlasts systemd's `RestartSec=5s` window (~21 s chain); the reconnect
+  bounce no longer resurrects a just-dismissed overlay and refocuses the
+  input; pasted queries are clamped by their **wire** size (JSON escapes +
+  UTF-8), so a large CJK/JSON paste can no longer get the connection dropped
+  and misreported as "daemon unavailable"; stale spawn banners clear on
+  success; retry-budget exhaustion says "type to retry".
+- **Daemon concurrency**: the scheduler's targeted rescan of unwatched
+  subtrees walks OUTSIDE the index write lock (plan/apply split) — it used to
+  stall every search for the whole traversal and could lose the shutdown
+  snapshot to `TimeoutStopSec`; the scan-generation/scanning-flag protocol is
+  atomic under one mutex (no stranded `scanning=true`); rescan applies
+  re-check supersession under the index lock, so a stale plan can never
+  tombstone a newer scan's entries.
+- **Protocol/client**: the client's response bound is its own 4 MiB (was the
+  64 KiB request-line cap, which a legitimate page of long paths crossed);
+  an empty response (clean EOF) gets its own truthful error; `omavry rescan
+  --root=` / `--root ""` are usage errors instead of a silent full rescan;
+  every CLI stderr write is EPIPE-guarded, and the guard no longer exits 0 on
+  a broken stderr pipe — the caller's intended failure code (1/2) now stands
+  in piped runs instead of a masked success (#204).
+- **D-Bus**: `GetConfig`/`ListRoots` are now permitted to root at the bus
+  layer (the policy only allowed the group, so `sudo omavry config get` died
+  with AccessDenied while the code and docs both accepted root);
+  `Introspectable`/`Peer` are allowed (busctl introspect works); a failed
+  excludes-reconcile rescan is logged instead of dropped; two sync file reads
+  in async methods moved under `spawn_blocking`; the service retries
+  connect/register/request_name every 10 s instead of going permanently
+  bus-less after a dbus-broker restart, and the unit orders itself
+  `After=dbus.service`.
+- **Cross-system**: the unit's memory limits are sized to measurements
+  (`MemoryHigh` 3G→4G, `MemoryMax` 4G→5G; the stale comment claimed a test
+  size ~10× below the observed 2.9 G peak — docs corrected too); the login1
+  idle hint is only queried when the local monitor already reports idle (it
+  opened a fresh system-bus connection every 5 s poll); `unmount()` keys
+  success on the mount point it was given (a same-device double mount made
+  success read as failure); `SetConfig("log_level")` no longer discards
+  `OMAVRYTHING_LOG`'s per-target directives; the `RuntimeDirectory=`
+  rationale in the unit, installer and troubleshooting is now factually
+  correct.
+- **Authorization hardening**: the no-group dev fallback socket is 0600
+  (owner-only) instead of 0660 to the invoker's primary group; device strings
+  reach `blkid` behind `--`; `ExecStopPost` sweeps from the kernel mount
+  table (`findmnt`) instead of glob-expanding a service-account-writable
+  directory as root.
+- **Watcher**: failed watches stay truthful on non-ENOSPC errors; the poll
+  loop retries `EINTR` instead of ending the watch thread.
+- **Docs**: the install flow is explicit-action-only everywhere (no
+  self-provisioning claims); update and removal paths documented end-to-end
+  (marketplace users included); socket-access/ACL and log-precedence
+  corrections; the site's nav gained the benchmarks and arm64-ci pages.
+
+### Fixed — the open audit issues (#196, #199–204)
+
+- **#196 — the pkexec installer can no longer be swapped after
+  authorization.** The plugin bootstrap now escalates through the root-owned
+  `/usr/lib/omavrything/privileged-install` launcher (installed by the AUR
+  package or a manual `sudo scripts/install.sh`): it digest-checks the
+  plugin's `install.sh` against the root-owned installer digest pin
+  (`scripts/installer-digests.txt`, one append-only line per release),
+  stages the inputs root-owned, and runs the staged copy — checked bytes are
+  executed bytes. Missing anchor exits 124 with re-anchor guidance; a digest
+  mismatch exits 125. `install.sh --from-plugin` never writes
+  `/usr/lib/omavrything`; the manual/archive path installs the launcher and
+  re-records the anchors; `install.sh` self-checks against the anchored
+  digest for its version when one exists. First installs without a previous
+  root moment keep the documented direct-pkexec residual
+  ([ADR-020](docs/decisions.md), docs/troubleshooting.md).
+- **#199 — the scan supersession outcome is a typed D-Bus error.** `Rescan`
+  (and the daemon's internal callers) report
+  `tech.alatcerdas.omavrything.Superseded` / `ShuttingDown` / `UnknownRoot` /
+  `Panicked` instead of a generic `Failed` whose message was matched with
+  `contains("superseded")` — a reworded message would have silently broken
+  MountVolume's bounded retry. The client recognizes the zbus reply-timeout
+  shape and `omavry mount-volume` explains what a 600 s method timeout means
+  while the inline indexing walk is still running.
+- **#200 — socket authorization is re-checked on live connections.** A user
+  removed from the `omavrything` group (or whose socket ACL was cleared) used
+  to keep search access for as long as their connection stayed up. Each
+  connection re-runs the authorization check at most every 5 s; a revoked
+  peer gets an error response and the connection is dropped. Root and the
+  daemon's own uid short-circuit, so the common case pays no NSS cost.
+- **#201 — the private-mount root is covered by its own lock.** The per-socket
+  singleton did not exclude a daemon started with a custom `--socket`; its
+  startup reconciliation or shutdown sweep could lazy-unmount the RUNNING
+  instance's live read-only NTFS mounts. A second flock on
+  `/run/omavrything/ntfs/.daemon-lock` (same creation rigor as the socket
+  singleton) excludes every instance that can touch the root; an instance
+  without write access to the root keeps starting, without private NTFS
+  mounts, as before.
+- **#202 — the login1 idle hint reuses a cached system-bus connection**
+  instead of performing a full D-Bus handshake per 5 s poll while the machine
+  is idle; a broker restart invalidates the cache and reconnects on the next
+  poll.
+- **#203 — same-device double-mount edges.** The daemon now prefers its own
+  private read-only mount when a device is mounted both by the desktop and
+  privately (the B12 writable-mount decision used to hinge on whichever
+  `/proc/mounts` entry came first), and a pre-existing mount that vanishes
+  between mount-table reads falls through to a fresh private mount instead of
+  indexing a root that no longer exists.
+
 ## [0.3.0] — 2026-12-29
 
 ### Added

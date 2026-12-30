@@ -68,6 +68,8 @@ inputs() {
     scripts/doctor.sh \
     scripts/fetch-daemon.sh \
     scripts/install.sh \
+    scripts/installer-digests.txt \
+    scripts/privileged-install \
     scripts/restart-all.sh \
     scripts/run-daemon.sh \
     scripts/uninstall.sh

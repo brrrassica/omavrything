@@ -122,7 +122,11 @@ as_user() {
 }
 
 # 1. Stop and disable the system service, if one was installed.
-if systemctl list-unit-files omavrythingd.service >/dev/null 2>&1; then
+# (list-unit-files exits 0 even when the unit file is absent — checked on an
+# installed host — so the guard must test the file itself or the block would
+# run on a never-installed host; harmless with `|| true`, but noisy.)
+if [[ -f /usr/lib/systemd/system/omavrythingd.service ]] &&
+  systemctl list-unit-files omavrythingd.service >/dev/null 2>&1; then
   log "stopping and disabling omavrythingd.service"
   systemctl disable --now omavrythingd.service >/dev/null 2>&1 || true
 fi

@@ -3,7 +3,7 @@
 <p class="tagline">Instant, index-backed file search: "Everything" built for Omarchy.</p>
 <p class="lede">A search bar in your <code>omarchy-shell</code>. Start typing and a scratchpad pane of results drops over whatever you are doing, backed by a daemon that keeps every mounted filesystem indexed in memory.</p>
 <div class="badges">
-<span class="badge ok">v0.3.0</span>
+<span class="badge ok">v0.3.1</span>
 <span class="badge">Omarchy Quattro 4.x</span>
 <span class="badge">Quickshell / Qt</span>
 <span class="badge">MIT</span>
@@ -30,9 +30,10 @@ Do you hate doing file management and consider instant file searching indispensa
 
 Omavrything brings it back. The UI lives in the `omarchy-shell` as a persistent
 search bar; typing opens a centered, adjustable-transparency scratchpad with a results
-table. A root system daemon (`omavrythingd`) keeps an in-memory index of all
-mounted filesystems — using directory traversal plus `inotify` for Linux
-filesystems (btrfs/ext4/xfs/f2fs) and the MFT for NTFS partitions.
+table. A root system daemon (`omavrythingd`) keeps an in-memory index of your local
+filesystems — directory traversal plus `inotify` for Linux filesystems
+(btrfs/ext4/xfs/f2fs) and the MFT for NTFS partitions (network filesystems are
+not auto-indexed).
 
 The UX is openly inspired by [Voidtools' Everything](https://www.voidtools.com/).
 
@@ -40,19 +41,20 @@ The UX is openly inspired by [Voidtools' Everything](https://www.voidtools.com/)
 
 <div class="grid">
 <div class="card"><span class="ico">⚡</span><h3>Instant results</h3><p>Queries are answered from an in-memory index — no directory walking at search time, so results land as fast as you can type.</p></div>
-<div class="card"><span class="ico">💽</span><h3>Whole-disk by default</h3><p>Every mounted filesystem is indexed. Linux filesystems are walked directly; NTFS partitions are read straight from the MFT on the block device.</p></div>
+<div class="card"><span class="ico">💽</span><h3>Whole-disk by default</h3><p>Local filesystems are indexed. Linux filesystems are walked directly; NTFS partitions are read straight from the MFT on the block device.</p></div>
 <div class="card"><span class="ico">🔄</span><h3>Live index</h3><p><code>inotify</code> follows changes on Linux filesystems, so the index keeps up with files being created, moved and deleted under it.</p></div>
 <div class="card"><span class="ico">🪟</span><h3>Native to Omarchy</h3><p>A Quickshell bar widget plus a centred overlay, wired to your Hyprland hotkey. It is a plugin, not a separate app you alt-tab to.</p></div>
 <div class="card"><span class="ico">🔒</span><h3>Least privilege</h3><p>The daemon runs as a dedicated <code>omavrything</code> user holding only the minimal capability set it needs — not full root.</p></div>
 <div class="card"><span class="ico">📴</span><h3>Local only</h3><p>There is no network client in the daemon and no telemetry. The UI talks to it over a local Unix socket.</p></div>
 <div class="card"><span class="ico">🪫</span><h3>Degraded, not silent</h3><p>Without the daemon the bar and overlay still open and say the index is unavailable, instead of quietly doing nothing.</p></div>
-<div class="card"><span class="ico">🧠</span><h3>Memory-capped</h3><p>The index is engineered to stay inside a fixed memory ceiling — roughly 70&nbsp;B per indexed file (≈210&nbsp;MB for 3&nbsp;M files), bounded by the unit's <code>MemoryHigh=3G</code>. See the <a href="docs/memory-optimization.html">memory notes</a>.</p></div>
+<div class="card"><span class="ico">🧠</span><h3>Memory-capped</h3><p>The index is engineered to stay inside a fixed memory ceiling — roughly 70&nbsp;B per indexed file for the index itself (plus the optional candidate index; ≈126&nbsp;B/entry measured live on a 7.1&nbsp;M-entry deployment), bounded by the unit's <code>MemoryHigh=4G</code>. See the <a href="docs/memory-optimization.html">memory notes</a>.</p></div>
 </div>
 
 ## Install
 
-**Recommended (marketplace plugin)** — one command, the plugin self-provisions
-the daemon on first use:
+**Recommended (marketplace plugin)** — one command to install the plugin; the
+system daemon is then set up with one explicit click in the overlay's settings
+panel (the plugin never raises the polkit prompt on its own):
 
 ```sh
 omarchy plugin add https://github.com/brrrassica/omavrything.git --enable

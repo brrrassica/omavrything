@@ -19,17 +19,32 @@
 # Exit codes:
 #   0    the system daemon is installed (or the user previously declined)
 #   1    the install did not complete
-#   126  pkexec: authentication dismissed or not authorized
-#   127  pkexec: the installer could not be executed
+#   124  the privileged installer is not anchored for this version (re-anchor
+#        needed: update the system package, or run 'sudo scripts/install.sh'
+#        once from the updated tree)
+#   125  the plugin's install.sh does not match the anchored digest (the tree
+#        may be tampered; do not retry)
+#   126  pkexec: authentication dismissed OR not authorized
+#   127  pkexec: the program could not be executed
 #
-# Known residual risk (issue #196): install.sh is read from the user-writable
-# plugin tree AFTER the polkit dialog is accepted, so a user-level process can
-# swap it in the authorization-to-exec window; the installer's internal
-# snapshots/verifications all live inside the very file that can be swapped.
-# Fully closing this needs a root-owned helper installed at a previous root
-# moment (AUR/archive install) that copies and digest-checks the installer
-# before executing it — tracked in #196. Exposure is bounded by the rule that
-# pkexec is only ever raised by an explicit user action, never automatically.
+# (Codes per pkexec(1) and docs/troubleshooting.md: 126 = dismissed or not
+# authorized, 127 = could not be executed; 124/125 are the #196 helper's.)
+#
+# Privileged installer (issue #196): install.sh used to be executed straight
+# from this user-writable tree after the polkit dialog was accepted, so a
+# user-level process could swap it in the authorization-to-exec window — and
+# every snapshot/verification the installer performs lives inside the very
+# file that can be swapped. When the system has the root-owned
+# /usr/lib/omavrything/privileged-install helper (installed by a previous root
+# moment: the AUR package or a manual 'sudo scripts/install.sh'), pkexec
+# executes THAT: the helper digest-checks this tree's install.sh against the
+# root-owned installer-digests pin, stages the tree root-owned, and runs the
+# staged copy, so a swapped file is never executed and the checked bytes are
+# the executed bytes. The first install on a system without a previous root
+# moment still escalates directly to this tree's install.sh — a documented
+# residual that only a previous root moment can remove.
+# Exposure is further bounded by the rule that pkexec is only ever raised by
+# an explicit user action, never automatically.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -85,8 +100,13 @@ if [[ -x "$DAEMON" ]] || [[ -S "$SOCKET" ]]; then
   if [[ "$force" == 0 && -n "$manifest_version" && "$installed_version" == "$manifest_version" ]]; then
     log "omavrythingd $installed_version is already installed (use --force to reinstall)"
     exit 0
+  elif [[ -n "$manifest_version" && "$installed_version" == "$manifest_version" ]]; then
+    # The documented update path runs --force right after a plugin update, so
+    # the common case here is EQUAL versions — "differs" would read as an error.
+    log "omavrythingd $installed_version matches the plugin; reinstalling (--force)"
+  else
+    log "omavrythingd ${installed_version:-unknown} differs from plugin ${manifest_version:-unknown}; updating"
   fi
-  log "omavrythingd ${installed_version:-unknown} differs from plugin ${manifest_version:-unknown}; updating"
 fi
 
 # A previous dismissal: do not nag on every shell restart. The marker records
@@ -154,13 +174,34 @@ if [[ "$local_build" == 1 ]]; then
 fi
 log "requesting administrator authentication to install the system daemon"
 set +e
-pkexec "$here/scripts/install.sh" "${install_args[@]}"
-rc=$?
+# Issue #196: prefer the root-owned launcher installed by a previous root
+# moment; fall back to the direct pkexec of this tree's installer only when
+# the helper does not exist yet (first install on the system). The helper
+# re-checks the version anchor itself as root and exits 124/125 with guidance
+# when it cannot vouch for this tree's installer.
+if [[ -x "/usr/lib/omavrything/privileged-install" ]]; then
+  pkexec /usr/lib/omavrything/privileged-install \
+    --plugin-root "$here" \
+    --bindir "$bindir" \
+    --version "${manifest_version:-}" \
+    ${local_build:+--no-verify}
+  rc=$?
+else
+  pkexec "$here/scripts/install.sh" "${install_args[@]}"
+  rc=$?
+fi
 set -e
 case "$rc" in
   0)
     rm -f "$DISMISSED_MARKER"
     log "system daemon installed"
+    ;;
+  124)
+    warn "the privileged installer is not anchored for version ${manifest_version:-?} on this system (issue #196);"
+    warn "re-anchor by updating the system package, or run 'sudo scripts/install.sh' once from the updated tree"
+    ;;
+  125)
+    warn "the plugin's install.sh does not match the anchored installer digest; the plugin tree may be tampered — refusing (docs/troubleshooting.md)"
     ;;
   126)
     mkdir -p "$CACHE_DIR"

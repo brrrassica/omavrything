@@ -33,6 +33,11 @@ Item {
   property bool cursorActive: false
   property var results: []
   property bool daemonAvailable: false
+  // Set when the daemon answered a search with an error response (it refused
+  // the request) — shown in the empty state instead of a misleading
+  // "No matches"; cleared on the next sent query.
+  property string searchError: ""
+  property int reloadAttempts: 0
   // True while the daemon is mapping an evicted index; the empty state shows a
   // "reloading" message and the query is retried.
   property bool indexLoading: false
@@ -83,10 +88,18 @@ Item {
   readonly property string pluginVersion: (root.manifest && root.manifest.version)
     ? String(root.manifest.version) : ""
   property string daemonVersion: ""
+  readonly property bool versionMismatch: {
+    var p = root.pluginVersion
+    var d = root.daemonVersion
+    return p !== "" && d !== "" && p !== d
+  }
   readonly property string versionLabel: {
     var plugin = root.pluginVersion !== "" ? "v" + root.pluginVersion : "unknown"
     var daemon = root.daemonVersion !== "" ? "v" + root.daemonVersion : "unavailable"
+    // A drift renders identically to a matched pair otherwise — the project's
+    // own doctor treats plugin/daemon version drift as an error; say so.
     return "Plugin " + plugin + "  ·  Daemon " + daemon
+      + (root.versionMismatch ? "  (version mismatch)" : "")
   }
 
   // Detected block volumes and their indexing status, shown at the bottom of
@@ -192,6 +205,7 @@ Item {
     root.cursorActive = false
     root.noMatch = false
     root.results = []
+    root.searchError = ""
     root.pendingQuerySeqs = []
     displayModel.clear()
     root.writeQuery("")
@@ -212,10 +226,17 @@ Item {
   }
 
   function close() {
+    root.closeSeq += 1
     root.pendingOpen = false
     root.pendingQuerySeqs = []
     root.opened = false
     root.probeRecoveryLeft = 0
+    // Mirror dismiss() (the host can hide the overlay via close() — hideAll,
+    // plugin toggle): settingsOpen drives volumesTimer, so leaving it true
+    // behind a hidden window spawns `omavry volumes --json` every 2 s
+    // indefinitely.
+    root.settingsOpen = false
+    root.indexLoading = false
     // Mirror dismiss(): the bar widget keeps showing the last query text
     // otherwise, because the shell can close the overlay without going
     // through dismiss().
@@ -230,11 +251,13 @@ Item {
   }
 
   function dismiss() {
+    root.closeSeq += 1
     root.pendingOpen = false
     root.pendingQuerySeqs = []
     root.opened = false
     root.settingsOpen = false
     root.probeRecoveryLeft = 0
+    root.indexLoading = false
     root.writeQuery("")
     if (root.shell && typeof root.shell.hide === "function")
       root.shell.hide((root.manifest && root.manifest.id) || "omavrything")
@@ -262,6 +285,13 @@ Item {
     if (root.daemonSetupState === "running") return
     root.daemonSetupState = "running"
     root.daemonSetupError = ""
+    // Reset the FailedToStart guard per REQUEST, not per exit: Quickshell
+    // emits `exited` before `runningChanged`, so a reset inside onExited
+    // races the guard test in onRunningChanged (the restart proc's success
+    // path keeps its state at "running" — exactly what the guard keys on —
+    // and reported "Could not start systemctl" after every SUCCESSFUL
+    // restart until the reset moved here).
+    daemonSetupProc.startedOk = false
     daemonSetupProc.running = true
   }
 
@@ -277,6 +307,16 @@ Item {
     if (root.daemonRestartState === "running") return
     root.daemonRestartState = "running"
     root.daemonRestartError = ""
+    // FailedToStart guard: reset per REQUEST (see runDaemonSetup) — resetting
+    // in onExited made every SUCCESSFUL restart report "Could not start
+    // systemctl" (exited fires before runningChanged; the success path
+    // deliberately keeps the state at "running").
+    daemonRestartProc.startedOk = false
+    // Bound the WHOLE flow from request time: a pkexec that never returns
+    // (no polkit agent) otherwise leaves "Restarting…" with a busy cursor
+    // indefinitely — the watchdog used to arm only on process exit, which a
+    // hung pkexec never reaches.
+    daemonRestartWatchdog.restart()
     daemonRestartProc.running = true
   }
 
@@ -290,11 +330,54 @@ Item {
   // text only — so a streaming or hostile clipboard owner can stall at most
   // one killed one-second process, never the shell.
   property bool pasteBusy: false
+  // Bumped by close()/dismiss(): a Qt.callLater callback scheduled before a
+  // dismissal must not resurrect the overlay one frame later (the reconnect
+  // bounce captures this and bails on a mismatch).
+  property int closeSeq: 0
 
   function pasteFromClipboard() {
     if (root.pasteBusy) return
     root.pasteBusy = true
     pasteProc.running = true
+  }
+
+  // UTF-8 byte length of str. The daemon's request-line limit counts BYTES,
+  // and what goes on the wire is JSON.stringify of the request: JSON escapes
+  // ("\" → \", a lone surrogate → \uXXXX) and non-ASCII characters in their
+  // UTF-8 form. String.length counts UTF-16 code units, which undercounts
+  // every CJK/astral character — capping by it would still let a paste of
+  // CJK text exceed the 64 KiB line limit and get the connection dropped.
+  function utf8WireLen(str) {
+    let bytes = 0
+    for (let i = 0; i < str.length; i++) {
+      const c = str.charCodeAt(i)
+      if (c < 0x80) bytes += 1
+      else if (c < 0x800) bytes += 2
+      else if (c >= 0xD800 && c <= 0xDBFF) {
+        const d = i + 1 < str.length ? str.charCodeAt(i + 1) : 0
+        if (d >= 0xDC00 && d <= 0xDFFF) { bytes += 4; i += 1 } // astral char
+        else bytes += 6                                        // \uXXXX escape
+      }
+      else bytes += 3
+    }
+    return bytes
+  }
+
+  // Longest prefix of q whose JSON-escaped UTF-8 form fits `budget` bytes
+  // (byte length is monotonic in prefix length, so a binary search lands on
+  // the exact boundary; ~16 probes of a bounded string per paste).
+  function clampQueryToWireBudget(q, budget) {
+    if (utf8WireLen(JSON.stringify(q)) <= budget) return q
+    let lo = 0, hi = q.length, best = 0
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1
+      if (utf8WireLen(JSON.stringify(q.substring(0, mid))) <= budget) {
+        best = mid; lo = mid + 1
+      } else {
+        hi = mid - 1
+      }
+    }
+    return q.substring(0, best)
   }
 
   function applyPastedText(raw) {
@@ -303,7 +386,13 @@ Item {
     // rather than injecting them into the search line.
     s = s.replace(/[\x00-\x1F\x7F]/g, "")
     if (s === "") return
-    root.filterText += s
+    // Cap the query below the daemon's 64 KiB request-line limit: a bigger
+    // request would get the connection dropped and misreported as "Search
+    // daemon unavailable". The budget is on the ESCAPED UTF-8 request (see
+    // utf8WireLen), 60000 bytes leaves ~5 KiB for the rest of the envelope;
+    // trimming to the budget keeps the head of the query stable. One paste
+    // adds at most 8 KiB, so the budget is rarely hit by real input.
+    root.filterText = clampQueryToWireBudget(root.filterText + s, 60000)
     root.selectedIndex = 0
     root.writeQuery(root.filterText)
     root.rebuild()
@@ -343,8 +432,11 @@ Item {
     // in-flight response would otherwise be applied after the newer request
     // was made but before it started. The in-flight epoch is captured at
     // actual start (onStarted), which is what makes the comparison real.
+    // The FailedToStart guards reset per request (see runDaemonSetup).
     root.configGetEpoch += 1
+    configGetProc.startedOk = false
     configGetProc.running = true
+    daemonVersionProc.startedOk = false
     daemonVersionProc.running = true
     root.refreshVolumes()
   }
@@ -358,6 +450,7 @@ Item {
     if (!root.settingsOpen) return
     // Epoch guard: see openSettings().
     root.volumesGetEpoch += 1
+    volumesGetProc.startedOk = false
     volumesGetProc.running = true
   }
 
@@ -366,6 +459,9 @@ Item {
     var parsed
     try { parsed = JSON.parse(text) } catch (e) { root.volumesError = "Could not read volumes"; return }
     if (!Array.isArray(parsed)) { root.volumesError = "Could not read volumes"; return }
+    // Same stale-spawn-error clear as applyConfig (success answers louder
+    // than an older run's failed guard).
+    root.volumesError = ""
     root.volumes = parsed
   }
 
@@ -374,6 +470,7 @@ Item {
     if (root.volumesBusy) return
     root.volumesBusy = true
     root.volumesError = ""
+    volumeMountProc.startedOk = false
     volumeMountProc.command = [root.configCommand, "mount-volume", device]
     volumeMountProc.running = true
   }
@@ -383,6 +480,7 @@ Item {
     if (root.volumesBusy) return
     root.volumesBusy = true
     root.volumesError = ""
+    volumeUnmountProc.startedOk = false
     volumeUnmountProc.command = [root.configCommand, "unmount-volume", device]
     volumeUnmountProc.running = true
   }
@@ -393,6 +491,11 @@ Item {
     var parsed
     try { parsed = JSON.parse(text) } catch (e) { root.settingsError = "Could not read settings"; return }
     if (!parsed || typeof parsed !== "object") return
+    // A successful read also clears a stale spawn error: a second
+    // openSettings() re-arms startedOk while the first spawn is still in
+    // flight, and that first run's FailedToStart guard would otherwise pin
+    // the banner even though this fresh run just answered.
+    root.settingsError = ""
     root.settings = parsed
     var opacity = Number(parsed.background_opacity)
     if (!isNaN(opacity) && opacity > 0) root.backgroundOpacity = opacity
@@ -460,10 +563,10 @@ Item {
     queryFileView.setText(text)
   }
 
-  // Schedule a search. Rapid keystrokes restart the debounce timer so a burst of
-  // typing issues one request instead of one per character; without this, a slow
-  // daemon falls behind and the UI lags by seconds.
+  // Rebuild is user-driven (keystroke, open): give the reload-retry chain a
+  // fresh budget on each deliberate action.
   function rebuild() {
+    root.reloadAttempts = 0
     searchDebounce.restart()
   }
 
@@ -474,9 +577,11 @@ Item {
       root.pendingQuerySeqs = []
       root.noMatch = false
       root.results = []
+      root.indexLoading = false
       displayModel.clear()
       return
     }
+    root.searchError = ""
     root.querySeq += 1
     root.pendingQuerySeqs.push(root.querySeq)
     var request = JSON.stringify({ q: root.filterText, limit: root.maxResults })
@@ -491,6 +596,16 @@ Item {
     try { response = JSON.parse(line) } catch (e) { return }
     if (!response || !Array.isArray(response.results)) return
 
+    // An error response is not "no matches": the daemon refused the request
+    // (e.g. an oversized line). Show the reason instead of a misleading cue.
+    if (typeof response.error === "string" && response.error !== "") {
+      root.searchError = response.error
+      root.indexLoading = false
+      root.results = []
+      displayModel.clear()
+      return
+    }
+
     // The daemon evicts the index when idle; a query while evicted returns
     // `state: "loading"` and starts the load. Retry shortly so the next
     // response carries results.
@@ -498,9 +613,11 @@ Item {
     if (root.indexLoading) {
       root.results = []
       displayModel.clear()
+      root.reloadAttempts += 1
       reloadRetry.restart()
       return
     }
+    root.reloadAttempts = 0
 
     // Bound the page. The daemon is trusted, but a spoofed socket or a
     // compromised daemon must not be able to make the shared shell allocate an
@@ -654,12 +771,15 @@ Item {
 
   // Retries a query while the daemon is reloading an evicted index. The daemon
   // materializes the owned index in the background (~1-2 s at 1.38 M records),
-  // so the retry is spaced to avoid a burst of requests while it runs.
+  // so the retry is spaced to avoid a burst of requests while it runs. The
+  // chain is bounded (reloadAttempts in handleResponse): a cold NTFS scan "can
+  // take minutes" — spinning a 500 ms retry forever behind the user's back is
+  // not the answer; the budget stops it and the next keystroke restarts it.
   Timer {
     id: reloadRetry
     interval: 500
     repeat: false
-    onTriggered: root.sendQuery()
+    onTriggered: if (root.reloadAttempts < 24) root.sendQuery()
   }
 
   // Probe which daemon socket exists before the Socket binds to a path. Runs
@@ -671,6 +791,12 @@ Item {
   // restart backoff) from "not installed": the setup row must not invite a
   // re-install during a mere restart.
   property bool daemonUnitPresent: false
+  // The system socket exists but this session cannot write to it (mode 0660
+  // omavrything:omavrything with no session ACL — the normal state after any
+  // daemon restart until the next login): connect(2) needs write permission,
+  // so search is dead for the session while the polkit-gated D-Bus controls
+  // still work. The setup row must say so instead of "starting…" forever.
+  property bool daemonSocketLocked: false
   // Bounded recovery retries for the socket probe: after a setup/restart the
   // unit is Type=simple, so `systemctl restart` (and therefore the process's
   // exit) can precede the daemon binding its socket — a single probe answers
@@ -697,6 +823,7 @@ Item {
       "sys=/run/omavrything/omavrything.sock; usr=$1; " +
       "if [ -S \"$sys\" ] && [ -w \"$sys\" ]; then echo system; " +
       "elif [ -n \"$usr\" ] && [ -S \"$usr\" ] && [ -w \"$usr\" ]; then echo user; " +
+      "elif [ -S \"$sys\" ]; then echo locked; " +
       "elif [ -f /usr/lib/systemd/system/omavrythingd.service ]; then echo starting; " +
       "else echo none; fi",
       "probe", root.userSocketDir !== "" ? root.userSocketDir + "/omavrything.sock" : ""]
@@ -704,20 +831,44 @@ Item {
       waitForEnd: true
       onStreamFinished: {
         var which = text.trim()
-        if (which === "system") {
-          root.socketPath = "/run/omavrything/omavrything.sock"
+        if (which === "system" || which === "user") {
+          root.socketPath = which === "system"
+            ? "/run/omavrything/omavrything.sock"
+            : root.userSocketDir + "/omavrything.sock"
           root.daemonUnitPresent = true
-        } else if (which === "user") {
-          root.socketPath = root.userSocketDir + "/omavrything.sock"
-          root.daemonUnitPresent = true
+          root.daemonSocketLocked = false
+          root.probeRecoveryLeft = 0
+          // Quickshell's Socket auto-reconnects only a connection that never
+          // established, and `connected: root.opened` re-runs setConnected
+          // only when `opened` CHANGES: after a restart or crash the old
+          // connection died while `opened` stayed true, so without re-arming
+          // the binding the overlay stays disconnected for the rest of the
+          // session even though the daemon is back (the "wait for reconnect"
+          // restart flow and the crash-revive path were structurally dead).
+          // Bounce the binding (one hidden frame) to reconnect and refresh.
+          if (root.opened && !sock.connected) {
+            const seq = root.closeSeq
+            root.opened = false
+            Qt.callLater(function() {
+              // The user may have closed/dismissed the overlay inside the
+              // one-frame window; a dismissal wins over the bounce.
+              if (root.closeSeq !== seq) return
+              root.opened = true
+              root.focusInput()
+              root.rebuild()
+            })
+          }
         } else {
           root.socketPath = ""
           root.daemonAvailable = false
           // "starting": neither socket is reachable but the system unit is
           // installed — a transient state (daemon restarting, systemd
-          // backoff). "none": no socket and no unit. Either way there is
-          // nothing to connect to yet; only the footer text differs.
-          root.daemonUnitPresent = which === "starting"
+          // backoff). "locked": the system socket exists but this session
+          // cannot write to it (no session ACL after a restart) — NOT
+          // transient, and the row must say so. "none": no socket and no
+          // unit. Either way there is nothing to connect to yet.
+          root.daemonUnitPresent = which === "starting" || which === "locked"
+          root.daemonSocketLocked = which === "locked"
           // A recovery chain is pending (setup/restart just succeeded):
           // retry — Type=simple means the daemon can bind AFTER the
           // triggering command returned.
@@ -726,7 +877,6 @@ Item {
             probeRetry.restart()
           }
         }
-        if (which === "system" || which === "user") root.probeRecoveryLeft = 0
         if (root.pendingOpen) {
           root.pendingOpen = false
           if (which === "system" || which === "user") {
@@ -734,7 +884,18 @@ Item {
             root.rebuild()
             Qt.callLater(root.focusInput)
           } else {
-            root.opened = false
+            // Daemon not reachable (or its socket is not writable): open
+            // anyway. A dead keybind with zero feedback reads as "the keybind
+            // is broken", and the settings panel's "System daemon → Set up"
+            // row — the documented first-run setup path — lives INSIDE this
+            // window, so the window must exist in exactly the state that row
+            // was built for. daemonAvailable stays false, so the "Search
+            // daemon unavailable" empty state explains itself; the bounded
+            // probe chain below picks a daemon that appears up without a
+            // re-summon.
+            root.opened = true
+            root.rebuild()
+            Qt.callLater(root.focusInput)
           }
         }
       }
@@ -750,13 +911,38 @@ Item {
     }
     onConnectionStateChanged: {
       root.daemonAvailable = sock.connected
-      if (!sock.connected) root.pendingQuerySeqs = []
-      if (sock.connected && root.opened) root.rebuild()
+      if (!sock.connected) {
+        root.pendingQuerySeqs = []
+        // Crash recovery with no user action: systemd revives the unit
+        // (Restart=on-failure, RestartSec=5s). The chain must OUTLAST that
+        // window: 8 × 700 ms ≈ 5.6 s ended right around the revive, so a
+        // daemon that came back at +5 s was never seen and the overlay stayed
+        // dead until re-summoned. 30 × 700 ms ≈ 21 s covers the backoff, the
+        // bind, and slack. The chain self-terminates when the budget is
+        // spent and is only re-armed here from a CLEAN budget
+        // (probeRecoveryLeft === 0), so a daemon that never comes back
+        // cannot spin it forever.
+        if (root.opened && root.probeRecoveryLeft === 0) {
+          root.probeRecoveryLeft = 30
+          probeRetry.restart()
+        }
+      }
+      if (sock.connected && root.opened) {
+        root.rebuild()
+        // A reconnect while the settings panel is open means the daemon came
+        // back (restart, crash-revive): the panel's config/volumes/version
+        // were loaded while the daemon was still binding and hold errors —
+        // reload them so the panel follows the daemon up instead of showing
+        // "Daemon unavailable" forever.
+        if (root.settingsOpen) root.openSettings()
+      }
       // The restart flow holds "Restarting…" until the daemon is reachable
       // again (a successful restart tears the socket down and rebinds it).
       // A LATER reconnect also clears a failed restart: the daemon came back
       // (possibly via the user's own recovery), and the row must stop
-      // showing the scary error while the socket is fine.
+      // showing the scary error while the socket is fine. (Reachable since
+      // the probe re-arms the binding on a resolved socket — before that fix
+      // this branch could never fire mid-session.)
       if (sock.connected
           && root.socketPath === "/run/omavrything/omavrything.sock"
           && (root.daemonRestartState === "running"
@@ -789,7 +975,6 @@ Item {
     stdout: StdioCollector { waitForEnd: true }
     stderr: StdioCollector { id: daemonSetupStderr; waitForEnd: true }
     onExited: function(exitCode) {
-      startedOk = false
       if (exitCode === 0) {
         root.daemonSetupState = "idle"
         // Re-probe the socket NOW: socketProbe is not periodic (it runs at
@@ -856,18 +1041,18 @@ Item {
       }
     }
     onExited: function(exitCode) {
-      startedOk = false
       if (exitCode === 0) {
         // The socket is (about to be) down: re-probe so `daemonAvailable`
         // follows the daemon back up, and re-load the settings data so the
         // version footer and volume list reflect the restarted daemon. The
-        // state clears on reconnect (see the Socket handler below) or when
-        // the watchdog fires. The probe retry chain covers systemd's
+        // state clears on reconnect (see the Socket handler) or when the
+        // watchdog fires. The probe retry chain covers systemd's
         // Type=simple window (`restart` returns before the daemon binds).
+        // The watchdog is NOT restarted here: it was armed at request time
+        // and keeps bounding the whole flow.
         root.probeRecoveryLeft = 8
         socketProbe.running = true
         if (root.settingsOpen) root.openSettings()
-        daemonRestartWatchdog.restart()
       } else {
         root.daemonRestartState = "failed"
         if (exitCode === 126) {
@@ -904,9 +1089,14 @@ Item {
       waitForEnd: true
       onStreamFinished: root.applyConfig(text)
     }
+    stderr: StdioCollector { id: configGetStderr; waitForEnd: true }
     onExited: function(exitCode) {
       if (exitCode !== 0 && root.configInFlight === root.configGetEpoch) {
-        root.settingsError = "Daemon unavailable"
+        // Surface the CLI's own stderr (polkit denial, daemon error) instead
+        // of flattening every failure into "Daemon unavailable" — the
+        // set-side procs in this file already do.
+        var err = String(configGetStderr.text || "").trim()
+        root.settingsError = err !== "" ? err : "Daemon unavailable"
       }
     }
   }
@@ -916,11 +1106,26 @@ Item {
   Process {
     id: daemonVersionProc
     command: [root.configCommand, "status", "--json"]
+    // FailedToStart emits no `exited`: without the unwedge the footer would
+    // show a stale daemon version from a previous session.
+    property bool startedOk: false
+    onStarted: startedOk = true
+    onRunningChanged: {
+      if (!running && !startedOk) {
+        startedOk = false
+        root.daemonVersion = ""
+      }
+    }
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: root.applyDaemonVersion(text)
     }
     onExited: function(exitCode) {
+      // Do NOT reset startedOk here: `exited` fires before `runningChanged`,
+      // so a reset would re-arm the FailedToStart guard for this very run and
+      // the guard would then wipe the version a successful fetch just set
+      // (drift detection died with it). The reset for the NEXT request
+      // happens onStarted-adjacent at the spawn site (line ~433).
       if (exitCode !== 0) root.daemonVersion = ""
     }
   }
@@ -974,9 +1179,11 @@ Item {
       waitForEnd: true
       onStreamFinished: root.applyVolumes(text)
     }
+    stderr: StdioCollector { id: volumesGetStderr; waitForEnd: true }
     onExited: function(exitCode) {
       if (exitCode !== 0 && root.volumesInFlight === root.volumesGetEpoch) {
-        root.volumesError = "Could not read volumes"
+        var err = String(volumesGetStderr.text || "").trim()
+        root.volumesError = err !== "" ? err : "Could not read volumes"
       }
     }
   }
@@ -988,7 +1195,21 @@ Item {
     id: volumeMountProc
     stdout: StdioCollector { waitForEnd: true }
     stderr: StdioCollector { id: volumeMountStderr; waitForEnd: true }
+    // FailedToStart (omavry missing) emits no `exited`: without the
+    // startedOk unwedge one failed spawn wedges volumesBusy at true and
+    // every mount/unmount button renders inert with no explanation, across
+    // settings reopens.
+    property bool startedOk: false
+    onStarted: startedOk = true
+    onRunningChanged: {
+      if (!running && !startedOk && root.volumesBusy) {
+        startedOk = false
+        root.volumesBusy = false
+        root.volumesError = "omavry could not be started"
+      }
+    }
     onExited: function(exitCode) {
+      startedOk = false
       root.volumesBusy = false
       if (exitCode !== 0) {
         var err = String(volumeMountStderr.text || "").trim()
@@ -1002,7 +1223,18 @@ Item {
     id: volumeUnmountProc
     stdout: StdioCollector { waitForEnd: true }
     stderr: StdioCollector { id: volumeUnmountStderr; waitForEnd: true }
+    // Same FailedToStart unwedge as the mount proc.
+    property bool startedOk: false
+    onStarted: startedOk = true
+    onRunningChanged: {
+      if (!running && !startedOk && root.volumesBusy) {
+        startedOk = false
+        root.volumesBusy = false
+        root.volumesError = "omavry could not be started"
+      }
+    }
     onExited: function(exitCode) {
+      startedOk = false
       root.volumesBusy = false
       if (exitCode !== 0) {
         var err = String(volumeUnmountStderr.text || "").trim()
@@ -1239,7 +1471,15 @@ Item {
               }
 
               Keys.onPressed: function(event) {
-                if (event.key === Qt.Key_Escape) { root.dismiss(); event.accepted = true }
+                if (event.key === Qt.Key_Escape) {
+                  // Esc backs out ONE level: settings first, then the
+                  // overlay. Escaping from inside the settings panel used to
+                  // dismiss the entire overlay, discarding in-flight settings
+                  // work mid-interaction (closeSettings was keyboard-
+                  // unreachable; the ✕ was the only way out).
+                  if (root.settingsOpen) root.closeSettings(); else root.dismiss()
+                  event.accepted = true
+                }
                 else if (event.key === Qt.Key_Up) { root.select(-1); event.accepted = true }
                 else if (event.key === Qt.Key_Down) { root.select(1); event.accepted = true }
                 else if (event.key === Qt.Key_PageUp) { root.select(-10); event.accepted = true }
@@ -1459,9 +1699,15 @@ Item {
             visible: root.results.length === 0 && !root.settingsOpen
             text: !root.daemonAvailable
               ? "Search daemon unavailable"
-              : (root.indexLoading
-                 ? "Reloading index…"
-                 : (root.filterText ? "No matches for “" + root.filterText + "”" : "Type to search files"))
+              : (root.searchError !== ""
+                 ? root.searchError
+                 : (root.indexLoading
+                 ? (root.reloadAttempts >= 24
+                    // Budget spent (see reloadRetry): keep going only when
+                    // the user acts, instead of an eternal "Reloading…".
+                    ? "Still reloading — type to retry"
+                    : "Reloading index…")
+                 : (root.filterText ? "No matches for “" + root.filterText + "”" : "Type to search files")))
             // Echoes the user's query; render as plain text so a query that
             // looks like rich text is never parsed by the rich-text engine.
             textFormat: Text.PlainText
@@ -1553,10 +1799,17 @@ Item {
                   if (root.daemonSetupState === "failed") {
                     return root.daemonSetupError !== "" ? root.daemonSetupError : "Setup failed"
                   }
-                  // The unit is installed but no socket is reachable: a
-                  // transient state (restarting, or systemd's restart
-                  // backoff). Do not invite a re-install during it.
-                  if (root.daemonUnitPresent) return "Installed — daemon starting…"
+                  // The unit is installed but no socket is reachable. A
+                  // writable-socket miss is transient (restarting, or
+                  // systemd's restart backoff) — do not invite a re-install
+                  // during it. An existing-but-unwritable socket is NOT
+                  // transient (no session ACL after a restart): say what to
+                  // do instead of "starting…" forever.
+                  if (root.daemonUnitPresent) {
+                    return root.daemonSocketLocked
+                      ? "Installed — access restricted: log out and back in"
+                      : "Installed — daemon starting…"
+                  }
                   return "Not installed — click to set up"
                 }
                 textFormat: Text.PlainText
@@ -1564,6 +1817,7 @@ Item {
                 opacity: {
                   if (root.daemonSetupState === "running") return 0.6
                   if (root.daemonSetupState === "failed") return 0.85
+                  if (!setupMouse.enabled) return 0.6
                   return setupMouse.containsMouse ? 0.95 : 0.6
                 }
                 font.family: root.fontFamily
@@ -1573,8 +1827,14 @@ Item {
                   id: setupMouse
                   anchors.fill: parent
                   hoverEnabled: true
-                  cursorShape: root.daemonSetupState === "running"
-                    ? Qt.BusyCursor : Qt.PointingHandCursor
+                  // Installed and idle (starting / access-restricted): not
+                  // clickable. The click runs bootstrap --force — a pointless
+                  // polkit prompt while the daemon is merely restarting, and
+                  // a re-install is exactly the wrong advice while the socket
+                  // is access-restricted.
+                  enabled: !(root.daemonUnitPresent && root.daemonSetupState === "idle")
+                  cursorShape: !enabled ? Qt.ArrowCursor
+                    : (root.daemonSetupState === "running" ? Qt.BusyCursor : Qt.PointingHandCursor)
                   onClicked: root.runDaemonSetup()
                 }
               }
@@ -2040,7 +2300,7 @@ Item {
             visible: root.settingsOpen
             text: root.versionLabel
             textFormat: Text.PlainText
-            color: root.foreground
+            color: root.versionMismatch ? Color.accent : root.foreground
             opacity: 0.5
             font.family: root.fontFamily
             font.pixelSize: Style.font.bodySmall

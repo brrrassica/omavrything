@@ -90,7 +90,11 @@ impl Watcher {
     /// not crossed (the scanner never indexes them, so their events would only
     /// be discarded) and a `(dev, inode)` visited set breaks bind-mount cycles
     /// where `read_dir` would keep yielding the bind target (issue 165).
-    pub fn watch_dir(&mut self, dir: &Path) -> io::Result<()> {
+    /// Recursively watch `dir` (boundaries + excludes + cycle-safe). Watch
+    /// failures never abort the walk: every failure is recorded in the failed
+    /// set (surfaced as `unwatched_dirs` and retried by the targeted rescan),
+    /// and this function therefore cannot fail — callers have no Err branch.
+    pub fn watch_dir(&mut self, dir: &Path) {
         let boundaries = mount_boundaries();
         let root_meta = fs::metadata(dir).ok();
         let root_dev = root_meta.as_ref().map(|m| m.dev());
@@ -116,44 +120,67 @@ impl Watcher {
                     self.failed.push(current);
                     continue;
                 }
-                Err(e) => return Err(e),
-            }
-
-            if let Ok(rd) = fs::read_dir(&current) {
-                for entry in rd.flatten() {
-                    // Match the scanner: `file_type()` comes from `readdir`'s
-                    // `d_type` and does not follow symlinks. A symlinked
-                    // directory is indexed as one symlink record, so descending
-                    // through it would watch a subtree (and alias a watch
-                    // descriptor) that has no index entries.
-                    if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                        continue;
-                    }
-                    let path = entry.path();
-                    // Mountinfo prunes nested mounts that share the root's
-                    // device (bind mounts, subvolumes); the walk root itself
-                    // is, of course, entered.
-                    if path != dir && boundaries.contains(&path) {
-                        continue;
-                    }
-                    // Directories are stat'd here (as in the scanner) so the
-                    // device can be compared and cycles detected.
-                    let Ok(m) = entry.metadata() else {
-                        continue;
-                    };
-                    if let Some(root_dev) = root_dev {
-                        if m.dev() != root_dev {
-                            continue;
-                        }
-                    }
-                    if !visited.insert((m.dev(), m.ino())) {
-                        continue;
-                    }
-                    stack.push(path);
+                Err(_e) => {
+                    // ENOSPC is the only error with a dedicated recovery
+                    // story (the overflow cooldown + re-watch). Every other
+                    // watch-add failure — EACCES on a directory whose mode
+                    // changed mid-walk, ESTALE on a deleted tree — used to
+                    // abort the ENTIRE traversal: every directory still on
+                    // the stack was never watched and never recorded, so
+                    // the failed-set (and the targeted re-walk that reads
+                    // it) believed a subtree was covered that was not.
+                    // Record the path and keep walking, mirroring the
+                    // scanner's per-directory error handling. (No logging
+                    // here: core has no logging dependency — the failed set
+                    // itself is surfaced as unwatched_dirs in GetStatus.)
+                    self.failed.push(current);
+                    continue;
                 }
             }
+
+            let rd = match fs::read_dir(&current) {
+                Ok(rd) => rd,
+                Err(_e) => {
+                    // Watched but unreadable: nothing below it is watched
+                    // either, and no future event will name its children.
+                    // Record the subtree so the failed-set stays the truth
+                    // for the re-walk/publish logic.
+                    self.failed.push(current);
+                    continue;
+                }
+            };
+            for entry in rd.flatten() {
+                // Match the scanner: `file_type()` comes from `readdir`'s
+                // `d_type` and does not follow symlinks. A symlinked
+                // directory is indexed as one symlink record, so descending
+                // through it would watch a subtree (and alias a watch
+                // descriptor) that has no index entries.
+                if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    continue;
+                }
+                let path = entry.path();
+                // Mountinfo prunes nested mounts that share the root's
+                // device (bind mounts, subvolumes); the walk root itself
+                // is, of course, entered.
+                if path != dir && boundaries.contains(&path) {
+                    continue;
+                }
+                // Directories are stat'd here (as in the scanner) so the
+                // device can be compared and cycles detected.
+                let Ok(m) = entry.metadata() else {
+                    continue;
+                };
+                if let Some(root_dev) = root_dev {
+                    if m.dev() != root_dev {
+                        continue;
+                    }
+                }
+                if !visited.insert((m.dev(), m.ino())) {
+                    continue;
+                }
+                stack.push(path);
+            }
         }
-        Ok(())
     }
 
     /// Directories that could not be watched (watch-limit exhaustion).
@@ -220,11 +247,19 @@ impl Watcher {
         };
         let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
         // SAFETY: `pfd` is a valid, single-element pollfd array.
-        let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
-        if rc < 0 {
-            return Err(io::Error::last_os_error());
+        // EINTR is retried (poll is NEVER restarted, not even with SA_RESTART
+        // — signal(7)); returning it as a hard error used to end the watch
+        // thread's inner loop on the first delivered signal.
+        loop {
+            let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+            if rc >= 0 {
+                return Ok(rc > 0);
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
         }
-        Ok(rc > 0)
     }
 
     /// Emit removals for moves that never paired with a `MOVED_TO`.
@@ -416,7 +451,7 @@ mod tests {
         }
 
         let mut watcher = Watcher::new().unwrap();
-        watcher.watch_dir(&base).expect("watch_dir must terminate");
+        watcher.watch_dir(&base);
 
         // The real subtree (base, sub) is watched; the mount point itself is
         // not (the mountinfo boundary set prunes it), and the cycle target is
@@ -436,7 +471,7 @@ mod tests {
         fs::create_dir_all(&base).unwrap();
 
         let mut watcher = Watcher::new().unwrap();
-        watcher.watch_dir(&base).unwrap();
+        watcher.watch_dir(&base);
 
         let file = base.join("created.txt");
         fs::File::create(&file).unwrap().write_all(b"hi").unwrap();
@@ -459,7 +494,7 @@ mod tests {
         fs::create_dir_all(&base).unwrap();
 
         let mut watcher = Watcher::new().unwrap();
-        watcher.watch_dir(&base).unwrap();
+        watcher.watch_dir(&base);
 
         let from = base.join("from.txt");
         let to = base.join("to.txt");
@@ -492,7 +527,7 @@ mod tests {
         fs::create_dir_all(&outside).unwrap();
 
         let mut watcher = Watcher::new().unwrap();
-        watcher.watch_dir(&base).unwrap();
+        watcher.watch_dir(&base);
 
         let from = base.join("leaving.txt");
         fs::write(&from, b"x").unwrap();
@@ -521,7 +556,7 @@ mod tests {
         fs::create_dir_all(&outside).unwrap();
 
         let mut watcher = Watcher::new().unwrap();
-        watcher.watch_dir(&base).unwrap();
+        watcher.watch_dir(&base);
         assert_eq!(
             watcher.watch_count(),
             3,
@@ -565,7 +600,7 @@ mod tests {
         fs::create_dir_all(base.join("moved/nested")).unwrap();
 
         let mut watcher = Watcher::new().unwrap();
-        watcher.watch_dir(&base).unwrap();
+        watcher.watch_dir(&base);
         assert_eq!(
             watcher.watch_count(),
             3,
@@ -618,7 +653,7 @@ mod tests {
         fs::create_dir_all(&base).unwrap();
 
         let mut watcher = Watcher::new().unwrap();
-        watcher.watch_dir(&base).unwrap();
+        watcher.watch_dir(&base);
         // A real descriptor is used as a stand-in: the overflow's own `wd`
         // is -1 and `inotify::WatchDescriptor` cannot be constructed with it
         // outside the inotify crate, but the handler never reads it.
@@ -658,7 +693,7 @@ mod tests {
         std::os::unix::fs::symlink(base.join("real"), base.join("inside-link")).unwrap();
 
         let mut watcher = Watcher::new().unwrap();
-        watcher.watch_dir(&base).unwrap();
+        watcher.watch_dir(&base);
 
         // Only base, real and real/nested are watched. The scanner indexes each
         // symlink as a single record and never descends through it, so the
@@ -695,7 +730,7 @@ mod tests {
 
         let mut watcher = Watcher::new().unwrap();
         watcher.set_excludes(GlobSet::new(&["**/.cache/**".to_string()]));
-        watcher.watch_dir(&base).unwrap();
+        watcher.watch_dir(&base);
 
         // Only `base` and `keep` are watched; the excluded `.cache` subtree is
         // skipped during the recursive descent.
@@ -732,7 +767,7 @@ mod tests {
 
         let mut watcher = Watcher::new().unwrap();
         watcher.set_excludes(GlobSet::new(&["**/.cache/**".to_string()]));
-        watcher.watch_dir(&base).unwrap();
+        watcher.watch_dir(&base);
         assert_eq!(
             watcher.watch_count(),
             2,
@@ -742,7 +777,7 @@ mod tests {
         // A runtime exclude update removes `.cache` from the set; the watcher
         // re-walk then installs watches for the subtree it previously skipped.
         watcher.set_excludes(GlobSet::default());
-        watcher.watch_dir(&base).unwrap();
+        watcher.watch_dir(&base);
         assert_eq!(
             watcher.watch_count(),
             4,
@@ -773,7 +808,7 @@ mod tests {
         fs::create_dir_all(base.join("keep")).unwrap();
 
         let mut watcher = Watcher::new().unwrap();
-        watcher.watch_dir(&base).unwrap();
+        watcher.watch_dir(&base);
         assert_eq!(watcher.watch_count(), 4);
 
         // Excluding a subtree at runtime must drop its watches, not just stop
@@ -808,7 +843,7 @@ mod tests {
         fs::create_dir_all(old.join("nested")).unwrap();
 
         let mut watcher = Watcher::new().unwrap();
-        watcher.watch_dir(&base).unwrap();
+        watcher.watch_dir(&base);
         assert_eq!(
             watcher.watch_count(),
             3,
@@ -875,7 +910,7 @@ mod tests {
         fs::create_dir_all(&base).unwrap();
 
         let mut watcher = Watcher::new().unwrap();
-        watcher.watch_dir(&base).unwrap();
+        watcher.watch_dir(&base);
 
         let old_dir = base.join("old");
         let new_dir = base.join("new");

@@ -12,11 +12,13 @@ UX "inspired" by [Voidtools Everything](https://www.voidtools.com/).
 
 The UI lives in the `omarchy-shell` (Quickshell/Qt) as a persistent search bar;
 typing opens a centered, high-transparency scratchpad with a results table. A root
-system daemon (`omavrythingd`) keeps an in-memory index of all mounted
-filesystems — using directory traversal + inotify for Linux filesystems
-(btrfs/ext4/xfs/f2fs) and the MFT for NTFS partitions.
+system daemon (`omavrythingd`) keeps an in-memory index of your local
+filesystems — directory traversal + inotify for Linux filesystems
+(btrfs/ext4/xfs/f2fs) and the MFT for NTFS partitions. Network filesystems are
+not auto-indexed, and removable media is indexed only through the NTFS/MFT
+path.
 
-> **Status:** v0.3.0. See [`docs/`](docs/) and the
+> **Status:** v0.3.1. See [`docs/`](docs/) and the
 > [changelog](CHANGELOG.md).
 
 ## Install
@@ -27,14 +29,24 @@ Add the plugin from the Omarchy marketplace (or by URL) and enable it:
 omarchy plugin add https://github.com/brrrassica/omavrything.git --enable
 ```
 
-On first start the plugin **self-provisions** the system daemon. It fetches the
-release binaries and verifies them against SHA-256 digests pinned in the
-reviewed source (`scripts/daemon-checksums.txt`); the installer re-verifies them
-before copying them into `/usr/bin` and running them as root. It then asks for
-administrator authentication once in the Omarchy polkit dialog. **Authenticate
-once when prompted**; the daemon, the `omavrything` user/group, the systemd
-service, and the D-Bus/polkit policy are installed and started for you. No
-terminal and no manual command is required.
+The plugin does NOT install the daemon on its own (no polkit prompt is ever
+raised automatically — a deliberate rule after the 2026-12-04 marketplace
+finding). Setting up the system daemon is an **explicit action in the search
+overlay's settings panel**:
+
+1. Summon the overlay: click the plugin's bar widget (magnifier icon), or bind
+   the hotkey below and press it.
+2. With the daemon not installed the overlay opens with a
+   "Search daemon unavailable" notice — open the settings panel (gear icon)
+   and click the **System daemon** row ("Not installed — click to set up").
+3. **Authenticate once** in the Omarchy polkit dialog. The plugin fetches the
+   release binaries and verifies them against SHA-256 digests pinned in the
+   reviewed source (`scripts/daemon-checksums.txt`); the installer re-verifies
+   them before copying them into `/usr/bin` and running them as root. The
+   daemon, the `omavrything` user/group, the systemd service, and the
+   D-Bus/polkit policy are installed and started for you. No terminal and no
+   manual command is required. To retry a dismissed prompt, run
+   `omarchy-shell tech.alatcerdas.omavrything setup`.
 
 Then bind a hotkey in `~/.config/hypr/bindings.lua`:
 
@@ -56,6 +68,11 @@ unzip omavrything-*.zip
 cd omavrything-*
 sudo ./scripts/install.sh
 ```
+
+Each release also publishes a `.sha256` asset next to the zip for manual
+verification (`sha256sum -c omavrything-*.zip.sha256`). The installer verifies
+the binaries against the digests pinned in the reviewed source regardless — the
+published `.sha256` is a convenience, not the trust anchor.
 
 Or from a source checkout:
 
@@ -101,9 +118,10 @@ See [`docs/install.md`](docs/install.md) for the full setup, including the D-Bus
 
 The daemon (`omavrythingd`) is a system service but does not run as full root: it
 runs as the dedicated `omavrything` user with only the minimal capabilities it
-needs (raw-device read, and a read-only NTFS mount when the kernel driver cannot
-read the MFT directly). It indexes mounted filesystems by traversal + inotify and
-reads NTFS partitions from the MFT on the block device.
+needs (raw-device read, and a read-only NTFS mount as a desktop-visible fallback
+when udisks2 cannot mount it — the MFT read itself never needs a mount). It
+indexes mounted filesystems by traversal + inotify and reads NTFS partitions
+from the MFT on the block device.
 
 **Nothing is sent anywhere.** The UI talks to the daemon over a local Unix socket
 (`/run/omavrything/omavrything.sock` for the system service, or
@@ -114,9 +132,12 @@ network client and no telemetry.
 ## Memory
 
 The daemon keeps the index in RAM so searches are instant — roughly 70 bytes
-per indexed file (≈210 MB for 3 M files; see
+per indexed file for the index itself (≈210 MB for 3 M files; see
 [`docs/memory-optimization.md`](docs/memory-optimization.md) for the
-breakdown), bounded by the unit's `MemoryHigh=3G`. An **optional,
+breakdown), plus the optional n-gram candidate index when enabled: measured
+live on a 7.1 M-entry deployment, ≈126 B/entry total (≈223 B/entry including
+allocator capacity headroom). Bounded by the unit's `MemoryHigh=4G` /
+`MemoryMax=5G`. An **optional,
 experimental** idle-eviction feature can release that memory when the desktop is
 idle: it writes the index to a memory-mapped snapshot and drops the in-memory
 copy, and the next query reloads it. It is **disabled by default**
@@ -146,6 +167,29 @@ Rendered at **<https://omavrything.alatcerdas.tech>** (mirror:
 - [`docs/e2e-checklist.md`](docs/e2e-checklist.md) — manual release checklist.
 - [`docs/troubleshooting.md`](docs/troubleshooting.md) — common issues (socket, inotify, NTFS).
 
+## Update
+
+Update the plugin and then bring the daemon along:
+
+```sh
+omarchy plugin update tech.alatcerdas.omavrything
+omarchy-shell tech.alatcerdas.omavrything setup
+```
+
+`omarchy plugin update` refreshes a marketplace/git checkout (it needs the
+clone's `.git`; an install from an extracted archive is refreshed by
+re-extracting and re-running its `sudo ./scripts/install.sh`). The plugin
+restarts with the new QML. The system daemon is a separate binary: the setup
+action re-runs the installer **unconditionally** (`bootstrap.sh --force` —
+authenticate once in the polkit dialog), which is what you want after every
+plugin update regardless of what `--version` reports. The fetch verifies the
+release against the digests pinned in the reviewed source, so an update can
+only install binaries the reviewed tree pinned. The settings panel's version
+footer says "(version mismatch)" whenever the plugin's and the daemon's
+versions differ — run the setup action when you see it. (The panel's
+"System daemon" row only offers setup while the daemon is *unavailable*; with
+the daemon up, the `omarchy-shell … setup` command above is the path.)
+
 ## Removal
 
 Remove the plugin from the shell:
@@ -155,13 +199,16 @@ omarchy plugin remove tech.alatcerdas.omavrything --yes
 ```
 
 This removes the plugin (the bar widget, overlay, and service) and its
-registration in `~/.config/omarchy/shell.json`. It does **not** remove the system
-daemon the plugin self-provisioned; remove that with the uninstaller from a
-checkout or the release archive:
+registration in `~/.config/omarchy/shell.json`. It does **not** remove the
+system daemon. `omarchy plugin add` clones the full repo into the plugin
+directory, so the uninstaller is right there — no checkout or archive needed:
 
 ```sh
-sudo scripts/uninstall.sh       # the daemon, system integration, and plugin
+sudo ~/.config/omarchy/plugins/tech.alatcerdas.omavrything/scripts/uninstall.sh
+# the daemon, system integration, and the plugin copy
 ```
+
+(From a checkout or an extracted release archive it is `sudo scripts/uninstall.sh`.)
 
 `scripts/uninstall.sh` also removes the plugin, so it is the single command for a
 full removal. `--keep-config` keeps `/etc/omavrything/config.toml`, `--keep-user`

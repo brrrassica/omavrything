@@ -115,10 +115,11 @@ that volume to be indexed.
 
 The daemon logs structured events to stderr in a stable
 `TIMESTAMP LEVEL target: message field=value` format, which journald captures
-and `journalctl -o json` can parse. The level comes from `--log-level`, the
-`log_level` config key, or the `OMAVRYTHING_LOG` environment variable (which
-accepts `RUST_LOG` syntax, e.g. `omavrythingd=debug,zbus=warn`), in that order of
-precedence. The default is `error`, so a production daemon is quiet unless
+and `journalctl -o json` can parse. The precedence is (highest first):
+`OMAVRYTHING_LOG` (which accepts `RUST_LOG` syntax, e.g.
+`omavrythingd=debug,zbus=warn`), then `--log-level`, then the `log_level` config
+key (its saved state over its base value), then the default. The default is
+`error`, so a production daemon is quiet unless
 something is wrong; raise it to `info` or `debug` when diagnosing.
 
 At `info`, the daemon also logs NTFS mount activity: each mount attempt and
@@ -220,10 +221,13 @@ non-empty `root` must be one of the configured roots.
 
 Signals: `IndexChanged(entries)` and `ScanProgress(phase, entries, errors)`.
 
-The read-only methods are open to all. `Rescan`, `MountNtfs`, `MountVolume`,
-`UnmountVolume`, and the privileged `SetConfig` keys (`excludes`, `ntfs`,
-`scan_interval`, `snapshot_interval`, `evict_idle_secs`, `log_level`,
-`candidate_index`, `ntfs_remount_readonly`), are gated by the
+Access is not uniform across the read-only methods: `ListVolumes` (and the
+unredacted parts of `GetStatus`) are open to all local users, but `GetConfig`
+and `ListRoots` are restricted to root, the daemon's uid, and the
+`omavrything` group (`may_read_private_state`). `Rescan`, `MountNtfs`,
+`MountVolume`, `UnmountVolume`, and the privileged `SetConfig` keys
+(`excludes`, `ntfs`, `scan_interval`, `snapshot_interval`, `evict_idle_secs`,
+`log_level`, `candidate_index`, `ntfs_remount_readonly`), are gated by the
 `tech.alatcerdas.omavrything.control` polkit action. The cosmetic
 `background_opacity` key uses `tech.alatcerdas.omavrything.set-config`
 (`allow_active=yes`), so the settings panel can save without a prompt. Both

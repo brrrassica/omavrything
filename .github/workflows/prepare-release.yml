@@ -86,14 +86,29 @@ jobs:
     steps:
       - name: Resolve the version under test
         id: version
+        env:
+          # Interpolating a workflow input into `run:` is command injection by
+          # construction (a value containing `"; cmd` executes in the
+          # privileged container; dispatch needs write access, but this is the
+          # exact pattern GitHub's hardening guide forbids). Pass through env
+          # and read it as data.
+          INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
           set -euo pipefail
-          if [[ -n "${{ github.event.inputs.version }}" ]]; then
-            version="${{ github.event.inputs.version }}"
-          else
+          version="${INPUT_VERSION:-}"
+          if [[ -z "$version" ]]; then
             version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
           fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          # A version is exactly x.y.z: this both rejects a malformed input at
+          # the boundary and makes every downstream
+          # ${{ steps.version.outputs.version }} interpolation provably a
+          # version token (the output is written only from this validated
+          # value, with printf, so no multi-line value can poison it).
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "error: version '$version' is not x.y.z" >&2
+            exit 1
+          fi
+          printf '%s\n' "version=$version" >> "$GITHUB_OUTPUT"
           echo "verifying version $version"
 
       # Fail fast with an actionable message instead of an obscure mount or
@@ -329,9 +344,18 @@ jobs:
       # deletes an earlier release's pins (this happened to 0.2.3 and, after the
       # 0.2.5 re-pin, to develop).
       - name: The pin file is a superset of the target branch
+        env:
+          INPUT_BASE: ${{ github.event.inputs.base }}
         run: |
           set -euo pipefail
-          base="${{ github.event.inputs.base }}"
+          # env: passthrough, not interpolation — see the version step.
+          base="${INPUT_BASE:-main}"
+          # A ref name, nothing else: this value is fetched and later
+          # interpolated into `git show origin/$base:...`.
+          if [[ ! "$base" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            echo "error: base '$base' is not a plain ref name" >&2
+            exit 1
+          fi
           git fetch --no-tags origin "$base"
           tmp="$(mktemp)"
           git show "origin/$base:scripts/daemon-checksums.txt" > "$tmp"

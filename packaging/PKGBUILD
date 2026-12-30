@@ -29,7 +29,7 @@
 #   makepkg --printsrcinfo > .SRCINFO
 
 pkgname=omavrything
-pkgver=0.3.0
+pkgver=0.3.1
 pkgrel=1
 pkgdesc="Instant, index-backed file search for Omarchy Quattro, inspired by Voidtools Everything"
 arch=('x86_64' 'aarch64')
@@ -115,6 +115,20 @@ package() {
   # Benchmark script (the same one the release archive ships under scripts/).
   install -Dm755 scripts/benchmark.sh \
     "$pkgdir/usr/share/omavrything/scripts/benchmark.sh"
+
+  # The privileged-install launcher and its trust anchors (issue #196): the
+  # plugin bootstrap escalates through the root-owned launcher when it exists,
+  # which digest-checks the plugin tree's installer before running it and
+  # closes the swap-after-authorization window. The daemon pin file is the
+  # upgrade trust anchor install.sh compares against. All three are installed
+  # by this package so the plugin flow is anchored from the first package
+  # install; install.sh (manual path) installs the same set.
+  install -Dm755 scripts/privileged-install \
+    "$pkgdir/usr/lib/omavrything/privileged-install"
+  install -Dm444 scripts/installer-digests.txt \
+    "$pkgdir/usr/lib/omavrything/installer-digests.txt"
+  install -Dm444 scripts/daemon-checksums.txt \
+    "$pkgdir/usr/lib/omavrything/daemon-checksums.txt"
 
   # License and documentation.
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"

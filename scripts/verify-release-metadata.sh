@@ -63,6 +63,22 @@ else
   bad "Cargo.toml workspace version is '${cargo_version:-missing}', expected $version"
 fi
 
+# --- Privileged installer digest pin (issue #196) -------------------------
+# The version being released must anchor the CURRENT scripts/install.sh in
+# scripts/installer-digests.txt: the plugin bootstrap's helper refuses an
+# unanchored version (exit 124), so a release whose installer digest entry is
+# missing or stale would force a manual re-anchor on every host after the
+# plugin upgrade.
+digests_file="scripts/installer-digests.txt"
+expected_installer="$(sha256sum scripts/install.sh | awk '{print $1}')"
+anchored_installer="$(awk -v f="install.sh-$version" '$2 == f { print $1; exit }' \
+  "$digests_file" 2>/dev/null || true)"
+if [[ "$anchored_installer" == "$expected_installer" ]]; then
+  note "installer-digests.txt anchors install.sh-$version = ${expected_installer:0:12}…"
+else
+  bad "installer-digests.txt has no entry matching the current install.sh for version $version (found: '${anchored_installer:-none}', expected: ${expected_installer:0:12}…); add the line '$expected_installer  install.sh-$version' to $digests_file"
+fi
+
 # --- Cargo.lock workspace packages ---------------------------------------
 # A stale lock entry makes the built binary report the old version even when
 # Cargo.toml was bumped.

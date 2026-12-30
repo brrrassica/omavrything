@@ -844,7 +844,11 @@ fn match_record_original(
         }
         rec.path_len as u32
     } else {
-        let parent = &records[rec.parent as usize];
+        // Checked like the neighbors (write_full_path_bytes, collect_under_path):
+        // the owned index and the snapshot loader both guarantee a valid
+        // parent, but this free function takes arbitrary records — a future
+        // caller with unvalidated data must get None, not a panic.
+        let parent = records.get(rec.parent as usize)?;
         let parent_path = stored_bytes(parent, paths);
         let name = stored_bytes(rec, paths);
         let sep: &[u8] = if parent_path.ends_with(b"/") {
@@ -1991,7 +1995,12 @@ impl Index {
         if stores_full_path(rec) {
             out.push_str(&String::from_utf8_lossy(stored_bytes(rec, &self.paths)));
         } else {
-            let parent = &self.records[rec.parent as usize];
+            // Checked like the other parent walks (match_record_original,
+            // collect_under_path): a corrupt parent reference truncates the
+            // path instead of panicking.
+            let Some(parent) = self.records.get(rec.parent as usize) else {
+                return;
+            };
             let p = String::from_utf8_lossy(stored_bytes(parent, &self.paths));
             out.push_str(&p);
             // The filesystem root "/" already ends with a separator.

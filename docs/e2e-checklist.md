@@ -114,7 +114,7 @@ Record the result of each item as pass/fail with the date and the Omarchy versio
 ## 10. Resource use
 
 - [ ] `systemctl status omavrythingd` shows RSS within the documented cap
-      (`MemoryHigh=3G`, `MemoryMax=4G`).
+      (`MemoryHigh=4G`, `MemoryMax=5G`).
 - [ ] A cold start from an empty snapshot indexing ~3M files peaks below
       900 MB RSS.
 - [ ] The daemon is idle (near-zero CPU) when the desktop is idle.

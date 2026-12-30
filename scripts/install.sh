@@ -172,6 +172,19 @@ if [[ -f "$here/scripts/daemon-checksums.txt" ]]; then
   cp "$here/scripts/daemon-checksums.txt" "$install_stage/scripts/" ||
     die "cannot snapshot scripts/daemon-checksums.txt for the privileged install"
 fi
+# The #196 helper and its digest pin: installed from the snapshot at the end
+# of the manual (non --from-plugin) path — the root moment that arms the
+# plugin flow's launcher. They must ship with the installer; a missing file
+# here would silently leave the next plugin flow on the legacy direct-pkexec
+# path, so fail closed.
+if [[ "$from_plugin" == 0 ]]; then
+  for helper_item in privileged-install installer-digests.txt; do
+    [[ -f "$here/scripts/$helper_item" ]] ||
+      die "missing $here/scripts/$helper_item; the privileged-install helper must ship with the installer (issue #196)"
+    cp "$here/scripts/$helper_item" "$install_stage/scripts/" ||
+      die "cannot snapshot scripts/$helper_item for the privileged install"
+  done
+fi
 chown -R root:root "$install_stage" || die "cannot take ownership of the install snapshot"
 chmod 755 "$install_stage"
 here="$install_stage"
@@ -180,6 +193,22 @@ here="$install_stage"
 # locate the pinned digests.
 version="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
   "$here/manifest.json" 2>/dev/null | head -n1)"
+
+# Defense-in-depth self-check (issue #196): when this system already anchors
+# installer digests (a previous install, or the AUR package), this very file
+# must match the anchored digest for its version. A first-ever install has no
+# anchor yet — that residual is why the plugin flow prefers the root-owned
+# scripts/privileged-install helper, and why this path's own recording below
+# is what arms it for the NEXT plugin flow.
+anchored_digests="/usr/lib/omavrything/installer-digests.txt"
+if [[ -f "$anchored_digests" && -n "$version" ]]; then
+  expected_installer="$(awk -v f="install.sh-$version" '$2 == f { print $1; exit }' \
+    "$anchored_digests")"
+  if [[ -n "$expected_installer" ]]; then
+    actual_installer="$(sha256sum "${BASH_SOURCE[0]}" | awk '{print $1}')"
+    [[ "$actual_installer" == "$expected_installer" ]] || die "this install.sh (sha256 $actual_installer) does not match the anchored digest for version $version in $anchored_digests; refusing to run — the tree it was read from is not the reviewed source"
+  fi
+fi
 
 # Verify the binaries against the digests pinned in the reviewed source before
 # installing or executing them as root. This is the enforcement point: it holds
@@ -207,11 +236,17 @@ if [[ "$no_verify" == 0 ]]; then
   # see scripts/checksums-add.sh). A checkout whose released digests were
   # rewritten or removed is refused here, at root, no matter what the
   # binaries match; a deliberate re-pin must remove the recorded file first.
+  # An entry whose NAME is absent from the new pin file is the normal
+  # rotation on the archive path: the embedded file carries only the current
+  # release's entries, so an older version's recorded pin is naturally gone.
+  # Skipping it loses nothing — the current version's entries are still
+  # hard-required below, and a rewritten digest keeps its name and dies.
   recorded="/usr/lib/omavrything/daemon-checksums.txt"
   if [[ -f "$recorded" ]]; then
     while read -r digest name; do
       [[ -n "$name" && "$digest" != "#"* ]] || continue
       current="$(awk -v f="$name" '$2 == f { print $1; exit }' "$checksums")"
+      [[ -n "$current" ]] || continue
       [[ "$current" == "$digest" ]] ||
         die "pinned digest for $name differs from the recorded install pins in $recorded; if this re-pin was deliberate, remove $recorded and re-run (or run sudo ./scripts/uninstall.sh once, which removes it)"
     done <"$recorded"
@@ -229,8 +264,21 @@ if [[ "$no_verify" == 0 ]]; then
   # Record the pins the running install was verified against: root-owned,
   # read-only, and independent of the checkout, so the system remembers which
   # digests it trusts and every future upgrade is checked against them.
-  install -d -m755 /usr/lib/omavrything
-  install -m444 "$checksums" "$recorded"
+  #
+  # This is also the root moment that arms the #196 helper for the NEXT
+  # plugin-driven flow: the root-owned privileged-install launcher and the
+  # installer digest pin are installed here — NEVER on the --from-plugin
+  # path, which must not be able to plant the trust chain it is verified
+  # against (a first plugin install on a helper-less system is the documented
+  # residual; the direct pkexec fallback covers it).
+  if [[ "$from_plugin" == 0 ]]; then
+    install -d -m755 /usr/lib/omavrything
+    install -m444 "$checksums" "$recorded"
+    install -m755 "$here/scripts/privileged-install" \
+      /usr/lib/omavrything/privileged-install
+    install -m444 "$here/scripts/installer-digests.txt" \
+      /usr/lib/omavrything/installer-digests.txt
+  fi
   log "verified the binaries against the pinned digests"
 else
   warn "skipping binary verification (--no-verify); only use this for a local build"
@@ -381,8 +429,9 @@ if ! systemd-sysusers; then
   die "systemd-sysusers failed; the omavrything user/group was not created"
 fi
 # Create /run/omavrything and /var/lib/omavrything now (the unit no longer uses
-# RuntimeDirectory=/StateDirectory=, which would give the service its own mount
-# namespace and hide its NTFS mounts from the desktop); tmpfiles.d recreates
+# RuntimeDirectory=/StateDirectory=: those options' stop-time cleanup must not
+# interact with the live read-only NTFS mounts under /run/omavrything/ntfs);
+# tmpfiles.d recreates
 # them on every boot. /var/lib/omavrything holds the index snapshot and the
 # state config, so the daemon (running as `omavrything`) can write both.
 if ! systemd-tmpfiles --create /usr/lib/tmpfiles.d/omavrything.conf; then
@@ -422,10 +471,11 @@ else
   warn "could not start omavrythingd; run 'sudo systemctl enable --now omavrythingd'"
 fi
 
-# 5. Wait for the daemon to be ready. The daemon cold-scans before it serves, so
-# this can take several seconds on a large index. Wait for the socket (the
+# 5. Wait for the daemon to be ready. Startup is non-blocking: the daemon
+# serves as soon as it is up and runs the index walk in the background, so
+# both endpoints appear within a few seconds. Wait for the socket (the
 # widget/CLI search path) and then for the D-Bus name (the CLI status/config
-# path, registered only after the scan) so the install is complete when it
+# path) so the install is complete when it
 # returns and the user does not need a `sleep` before the first command.
 sock=/run/omavrything/omavrything.sock
 for _ in $(seq 1 300); do

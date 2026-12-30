@@ -35,6 +35,10 @@ on:
       tag:
         description: 'Tag to release (e.g. v0.1.3)'
         required: true
+      expected_commit:
+        description: 'Commit SHA the tag must point at (the merge commit main CI validated). Optional but strongly recommended: without it the tag-immutability guard cannot detect a re-pointed tag, because the checkout IS the tag''s current target.'
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -159,10 +163,22 @@ jobs:
 
       - name: Resolve the release tag
         id: tag
+        env:
+          # env: passthrough, not interpolation — an input value with `"; cmd`
+          # in it must never reach a run: block (see prepare-release.yml).
+          INPUT_TAG: ${{ github.event.inputs.tag }}
         run: |
-          tag="${{ github.event.inputs.tag || github.ref_name }}"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          tag="${INPUT_TAG:-$GITHUB_REF_NAME}"
+          # One validated token: downstream steps interpolate
+          # steps.tag.outputs.tag/version; the validation here makes those
+          # interpolations provably safe.
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "error: tag '$tag' is not vX.Y.Z" >&2
+            exit 1
+          fi
+          printf '%s\n' "tag=$tag" >> "$GITHUB_OUTPUT"
+          printf '%s\n' "version=${tag#v}" >> "$GITHUB_OUTPUT"
 
       # The digest pin is only meaningful if the compiler is the one the pin
       # was produced with. 1.99.1 is the Rust release (commit 58cf8f9c3) the
@@ -195,6 +211,9 @@ jobs:
       # annotated tag was replaced by a lightweight one. Either way the published
       # artifact would not correspond to the reviewed tag.
       - name: Refuse a tag that no longer points at its original commit
+        env:
+          # env: passthrough, not interpolation — see the tag step.
+          EXPECTED_COMMIT: ${{ github.event.inputs.expected_commit }}
         run: |
           set -euo pipefail
           tag="${{ steps.tag.outputs.tag }}"
@@ -208,8 +227,23 @@ jobs:
           fi
           tagged="$(git rev-parse "refs/tags/${tag}^{commit}")"
           echo "tag ${tag} -> ${tagged}"
+          # The checkout above used `ref: <tag>` — HEAD IS the tag's current
+          # target, so a `merge-base --is-ancestor tagged HEAD` check can never
+          # fail: a force-re-pointed tag re-points the checkout with it. The
+          # only state that proves the tag is the one the gate validated is the
+          # commit the DISPATCHER recorded then — compare against it when
+          # provided.
+          if [[ -n "$EXPECTED_COMMIT" && "$tagged" != "$EXPECTED_COMMIT" ]]; then
+            echo "error: ${tag} points at ${tagged}, but the release was dispatched" >&2
+            echo "       for commit ${EXPECTED_COMMIT}. The tag was re-pointed after" >&2
+            echo "       the gate; do not publish this build." >&2
+            exit 1
+          fi
           # The tagger's dereferenced commit must be an ancestor of, or equal to,
-          # the checked-out commit that is about to be built.
+          # the checked-out commit that is about to be built. Vacuous in both
+          # trigger modes (a dispatch checkout is `ref: <tag>`, and a tag push
+          # checks out the tag's own target), but harmless — the EXPECTED_COMMIT
+          # comparison above is the check that actually bites.
           if ! git merge-base --is-ancestor "$tagged" HEAD; then
             echo "error: ${tag} points at ${tagged}, which is not an ancestor of the" >&2
             echo "       checked-out commit $(git rev-parse HEAD)" >&2

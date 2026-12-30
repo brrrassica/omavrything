@@ -43,10 +43,36 @@ pub struct DbusClient {
     proxy: ManagerProxy<'static>,
 }
 
+/// The per-call method timeout.
+///
+/// The daemon runs rescans INLINE in the D-Bus call (the method returns the
+/// entries added), so the timeout must cover a full walk of a large root —
+/// minutes, not seconds. It exists to turn "wedged bus / hung daemon" into an
+/// error instead of an eternal hang, not to bound normal work.
+const DBUS_METHOD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Whether `err` is a method-reply timeout: the proxy's `method_timeout`
+/// fired and zbus surfaced it as an I/O error of kind `TimedOut`
+/// (zbus 6.x `runtime::timeout`).
+///
+/// Distinguishing this from a daemon-reported failure lets the CLI add a
+/// hint where the timeout is expected to mean "the inline walk is still
+/// running" (issue #199): the daemon's MountVolume times out client-side
+/// after 600 s while a huge volume is still being indexed.
+pub fn is_method_timeout(err: &zbus::Error) -> bool {
+    matches!(
+        err,
+        zbus::Error::InputOutput(e) if e.kind() == std::io::ErrorKind::TimedOut
+    )
+}
+
 impl DbusClient {
     /// Connect to the system bus and bind the manager proxy.
     pub async fn connect() -> zbus::Result<Self> {
-        let connection = zbus::Connection::system().await?;
+        let connection = zbus::connection::Builder::system()
+            .method_timeout(DBUS_METHOD_TIMEOUT)
+            .build()
+            .await?;
         let proxy = ManagerProxy::new(&connection).await?;
         Ok(Self { proxy })
     }
@@ -69,11 +95,6 @@ impl DbusClient {
     /// Set a configuration value.
     pub async fn set_config(&self, key: &str, value: &str) -> zbus::Result<()> {
         self.proxy.set_config(key, value).await
-    }
-
-    /// The indexed roots.
-    pub async fn roots(&self) -> zbus::Result<Vec<String>> {
-        self.proxy.list_roots().await
     }
 
     /// Every detected block volume with its indexing status.

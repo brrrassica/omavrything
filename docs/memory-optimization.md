@@ -18,6 +18,12 @@ proposals are **already implemented**. Per live record, steady state:
 | [`PathIndex`](../crates/omavrything-core/src/index.rs:164) | ~9 B x load factor (~10 B) | `HashMap<u32, u32>` hash + index, no path copy |
 | **Total** | **~70 B/file** | ~210 MB for 3M files |
 
+Measured whole-daemon figures on a live 7.1 M-entry deployment (0.3.1,
+candidate index enabled): **≈126 B/entry live**, **≈223 B/entry including
+allocator capacity headroom**; peak RSS 2.9 G. The gap to the 70 B index
+figure is the n-gram candidate index plus capacity slack, not a regression
+of the table below.
+
 Directories store their full path; files store only their basename and reference
 their parent, so a directory's path is not duplicated in every descendant.
 

@@ -1,7 +1,7 @@
 [Unit]
 Description=omavrything file index daemon
 Documentation=man:omavrythingd(8)
-After=local-fs.target
+After=local-fs.target dbus.service
 Wants=local-fs.target
 StartLimitIntervalSec=60
 StartLimitBurst=5
@@ -24,14 +24,19 @@ TimeoutStopSec=30s
 # volume dirty.
 #
 # The ExecStopPost sweep is deliberately blunt: it lazy-unmounts EVERYTHING
-# under /run/omavrything/ntfs — including a mount an administrator placed
-# there manually. Accepted: a stale daemon-owned NTFS mount left behind by a
-# forced close is the failure this recovers from, and reconciling against
+# mounted under /run/omavrything/ntfs — including a mount an administrator
+# placed there manually. Accepted: a stale daemon-owned NTFS mount left behind
+# by a forced close is the failure this recovers from, and reconciling against
 # mounts.state here would risk skipping a mount whose state file was lost
 # mid-write — exactly the case needing recovery. Keep foreign mounts out of
 # this daemon-private tree (tmpfiles creates it 0750 omavrything:omavrything).
+# The list comes from the KERNEL's mount table (findmnt), not from a shell
+# glob over that directory: the directory is writable by the service account,
+# and glob expansion as root would ingest whatever names it planted there
+# (leading-dash names parsed as umount options, symlinks followed to
+# unmount unrelated live targets).
 KillSignal=SIGTERM
-ExecStopPost=+/bin/sh -c 'umount -l /run/omavrything/ntfs/* 2>/dev/null; true'
+ExecStopPost=+/bin/sh -c 'findmnt -rn -o TARGET 2>/dev/null | grep "^/run/omavrything/ntfs/" | xargs -d "\n" -r umount -l -- 2>/dev/null; true'
 
 # Run as a dedicated unprivileged user. The daemon reads raw block devices (the
 # NTFS MFT) and, as a fallback, mounts them read-only, so it keeps only those
@@ -39,21 +44,25 @@ ExecStopPost=+/bin/sh -c 'umount -l /run/omavrything/ntfs/* 2>/dev/null; true'
 User=omavrything
 Group=omavrything
 # The runtime and state directories are created by the tmpfiles.d drop-in and
-# the installer rather than RuntimeDirectory=/StateDirectory=: systemd sets
-# those up through bind mounts, which would give the service its own mount
-# namespace and hide its read-only NTFS mounts from the desktop.
+# the installer rather than RuntimeDirectory=/StateDirectory=: the stop-time
+# cleanup those options perform (rm -rf semantics) must not interact with the
+# live read-only NTFS mounts the daemon keeps under /run/omavrything/ntfs.
+# (No mount namespace is involved for a plain User= service either way —
+# the earlier claim that these options would isolate the mounts was wrong.)
 CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_ADMIN
 AmbientCapabilities=CAP_DAC_READ_SEARCH CAP_SYS_ADMIN
 
 # Resource limits.
-# The ceiling is generous on purpose: a cold initial scan that includes several
-# large NTFS mounts peaks well above 1 GB, and the idle evictor brings the RSS
-# back down to the snapshot mapping plus a small delta afterwards, so a high
-# transient peak is not a high steady state. MemoryHigh sits above the measured
-# peak so ordinary indexing is never throttled; MemoryMax is the hard ceiling
-# that OOM-kills the cgroup if the index grows well beyond the tested size.
-MemoryHigh=3G
-MemoryMax=4G
+# Measured scaling (0.3.1, reference host, 7.1 M entries, candidate index
+# enabled): ~126 B/entry live, ~223 B/entry including allocator capacity
+# headroom; that invocation peaked at 2.9 G. MemoryHigh sits above the
+# measured peak so ordinary indexing is never throttled (it is reached at
+# roughly 18 M entries); MemoryMax is the deliberate hard ceiling whose
+# OOM-kill + Restart=on-failure guard runaway growth. The idle evictor brings
+# RSS back to the snapshot mapping plus a small delta afterwards, so a high
+# transient peak is not a high steady state.
+MemoryHigh=4G
+MemoryMax=5G
 CPUQuota=50%
 TasksMax=64
 LimitNOFILE=65536

@@ -5,11 +5,16 @@
 //! a human-readable output and, where it makes sense, a `--json` mode for
 //! scripting.
 
-use omavrything_client::{DbusClient, SocketClient};
+use omavrything_client::{DbusClient, SocketClient, is_method_timeout};
 use omavrything_core::VERSION;
 
 fn main() {
-    let mut args = std::env::args().skip(1);
+    // `args_os` + lossy: `std::env::args()` panics (exit 101) on non-UTF-8
+    // argv — `omavry search $'\xff\xfe'` died instead of answering. A query
+    // is text; lossy conversion turns unencodable bytes into U+FFFD.
+    let mut args = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned());
     let command = args.next().unwrap_or_else(|| "help".to_string());
     let rest: Vec<String> = args.collect();
 
@@ -23,7 +28,7 @@ fn main() {
                 .collect::<Vec<_>>()
                 .join(" ");
             if query.trim().is_empty() {
-                eprintln!("usage: omavry search [--json] <query>");
+                eprint_line("usage: omavry search [--json] <query>");
                 std::process::exit(2);
             }
             std::process::exit(search(&query, json));
@@ -32,10 +37,13 @@ fn main() {
             let json = rest.iter().any(|a| a == "--json");
             std::process::exit(status(json));
         }
-        "rescan" => {
-            let root = parse_root(&rest);
-            std::process::exit(rescan(root.as_deref()));
-        }
+        "rescan" => match parse_rescan_args(&rest) {
+            Ok(root) => std::process::exit(rescan(root.as_deref())),
+            Err(usage) => {
+                eprint_line(&usage);
+                std::process::exit(2);
+            }
+        },
         "volumes" => {
             let json = rest.iter().any(|a| a == "--json");
             std::process::exit(volumes(json));
@@ -43,21 +51,21 @@ fn main() {
         "mount" => match rest.iter().find(|a| !a.starts_with("--")) {
             Some(uuid) => std::process::exit(mount(uuid)),
             None => {
-                eprintln!("usage: omavry mount <uuid>");
+                eprint_line("usage: omavry mount <uuid>");
                 std::process::exit(2);
             }
         },
         "mount-volume" => match rest.iter().find(|a| !a.starts_with("--")) {
             Some(device) => std::process::exit(mount_volume(device)),
             None => {
-                eprintln!("usage: omavry mount-volume <device>");
+                eprint_line("usage: omavry mount-volume <device>");
                 std::process::exit(2);
             }
         },
         "unmount-volume" => match rest.iter().find(|a| !a.starts_with("--")) {
             Some(device) => std::process::exit(unmount_volume(device)),
             None => {
-                eprintln!("usage: omavry unmount-volume <device>");
+                eprint_line("usage: omavry unmount-volume <device>");
                 std::process::exit(2);
             }
         },
@@ -72,13 +80,13 @@ fn main() {
                 "set" => match (it.next(), it.next()) {
                     (Some(key), Some(value)) => std::process::exit(config_set(key, value)),
                     _ => {
-                        eprintln!("usage: omavry config set <key> <value>");
+                        eprint_line("usage: omavry config set <key> <value>");
                         std::process::exit(2);
                     }
                 },
                 _ => {
-                    eprintln!(
-                        "usage: omavry config get [--json] | omavry config set <key> <value>"
+                    eprint_line(
+                        "usage: omavry config get [--json] | omavry config set <key> <value>",
                     );
                     std::process::exit(2);
                 }
@@ -86,29 +94,61 @@ fn main() {
         }
         "help" | "-h" | "--help" => print_help(),
         "-V" | "--version" => {
-            println!("omavry {VERSION}");
+            // Guarded like every other stdout write: an EPIPE here must exit
+            // 0 (the intended code for --version), not panic with 101.
+            print_line(&format!("omavry {VERSION}"));
             std::process::exit(0);
         }
         other => {
-            eprintln!("unknown command: {other}");
+            eprint_line(&format!("unknown command: {other}"));
             print_help();
             std::process::exit(2);
         }
     }
 }
 
-/// Parse `--root <path>` or `--root=<path>` from the argument list.
-fn parse_root(args: &[String]) -> Option<String> {
+/// Parse the rescan argument list: `--root <path>` or `--root=<path>`, and
+/// nothing else.
+///
+/// Anything else is a usage error (exit 2), not a silent full rescan:
+/// `omavry rescan --root` (missing value) and `omavry rescan /data` (a
+/// positional this subcommand never accepted) used to fall through to
+/// "rescan everything" — the heaviest mutating operation the daemon has,
+/// superseding any running scan — with exit 0 and no complaint. A typo must
+/// not launch it.
+fn parse_rescan_args(args: &[String]) -> Result<Option<String>, String> {
+    let mut root: Option<String> = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
-        if arg == "--root" {
-            return it.next().cloned();
+        let value = if arg == "--root" {
+            match it.next() {
+                Some(value) => Some(value.clone()),
+                None => {
+                    return Err(
+                        "usage: omavry rescan [--root <path>] (--root needs a path)".to_string()
+                    );
+                }
+            }
+        } else if let Some(value) = arg.strip_prefix("--root=") {
+            Some(value.to_string())
+        } else {
+            return Err(format!(
+                "usage: omavry rescan [--root <path>] (unexpected argument: {arg})"
+            ));
+        };
+        // An empty path is never a real root — and the daemon reads an EMPTY
+        // root as "all roots", so `--root=` and `--root ''` would launch the
+        // heaviest mutating operation there is, exactly like the
+        // missing-value case did.
+        if value.as_deref() == Some("") {
+            return Err("usage: omavry rescan [--root <path>] (--root needs a path)".to_string());
         }
-        if let Some(value) = arg.strip_prefix("--root=") {
-            return Some(value.to_string());
+        if value.is_some() && root.is_some() {
+            return Err("usage: omavry rescan [--root <path>] (--root given twice)".to_string());
         }
+        root = value.or(root);
     }
-    None
+    Ok(root)
 }
 
 /// Write one line to stdout, exiting quietly with 0 on a broken pipe.
@@ -122,6 +162,28 @@ fn print_line(line: &str) {
     if writeln!(out, "{line}").is_err() {
         std::process::exit(0);
     }
+}
+
+/// Write one line to stderr, ignoring write errors.
+///
+/// The stdout incident (`print_line`/`print_summary`, this file) was fixed for
+/// success output only — every *error and usage* path still used raw
+/// `eprintln!`. The smoke test pipes stdout AND stderr (`2>&1 | head -1`), and
+/// the `head` exit races any stderr write: an unguarded `eprintln!` panics
+/// ("failed printing to stderr", exit 101), swallowing the real diagnostic and
+/// — under the smoke script's `set -e` — killing the run. The intended exit
+/// code is applied by the CALLER after this returns — every call site is
+/// followed by an explicit `exit`/`return` with its own code — so a broken
+/// stderr pipe must NOT exit here at all: exiting 0 on EPIPE would replace
+/// the caller's intended 1/2 precisely in the scenario this function was
+/// written for (issue #204). A failed write therefore falls through silently
+/// and the caller's code stands; further writes on the dead pipe fail the
+/// same way. (`print_summary` differs: its callers exit 0 anyway, so exiting
+/// 0 on EPIPE there is the intended code.)
+fn eprint_line(line: &str) {
+    use std::io::Write;
+    let mut err = std::io::stderr().lock();
+    let _ = writeln!(err, "{line}");
 }
 
 /// Write the summary line to stderr, exiting quietly with 0 on a broken pipe.
@@ -145,8 +207,8 @@ fn search(query: &str, json: bool) -> i32 {
     let mut client = match SocketClient::connect_default() {
         Ok(client) => client,
         Err(err) => {
-            eprintln!("cannot connect to the daemon: {err}");
-            eprintln!("is omavrythingd running?");
+            eprint_line(&format!("cannot connect to the daemon: {err}"));
+            eprint_line("is omavrythingd running?");
             return 1;
         }
     };
@@ -160,7 +222,7 @@ fn search(query: &str, json: bool) -> i32 {
         let response = match client.search(query, 50, 0) {
             Ok(response) => response,
             Err(err) => {
-                eprintln!("search failed: {err}");
+                eprint_line(&format!("search failed: {err}"));
                 return 1;
             }
         };
@@ -171,7 +233,17 @@ fn search(query: &str, json: bool) -> i32 {
     };
 
     if let Some(err) = &response.error {
-        eprintln!("error: {err}");
+        if json {
+            // Print the full response — the `error` field included — so a
+            // --json consumer can read the structured body; the exit code
+            // still says failure. Human mode keeps the prose.
+            match serde_json::to_string(&response) {
+                Ok(text) => print_line(&text),
+                Err(_) => eprint_line(&format!("error: {err}")),
+            }
+        } else {
+            eprint_line(&format!("error: {err}"));
+        }
         return 1;
     }
 
@@ -181,7 +253,7 @@ fn search(query: &str, json: bool) -> i32 {
     // instead — HUMAN output only: JSON consumers read `state: "loading"`
     // from the body themselves, and refusing to print it would break them.
     if !json && response.is_loading() {
-        eprintln!("index is reloading (evicted); try again shortly");
+        eprint_line("index is reloading (evicted); try again shortly");
         return 1;
     }
 
@@ -189,7 +261,7 @@ fn search(query: &str, json: bool) -> i32 {
         match serde_json::to_string(&response) {
             Ok(text) => print_line(&text),
             Err(err) => {
-                eprintln!("search failed: {err}");
+                eprint_line(&format!("search failed: {err}"));
                 return 1;
             }
         }
@@ -213,7 +285,7 @@ fn status(json: bool) -> i32 {
             let client = match DbusClient::connect().await {
                 Ok(client) => client,
                 Err(err) => {
-                    eprintln!("cannot connect to the D-Bus interface: {err}");
+                    eprint_line(&format!("cannot connect to the D-Bus interface: {err}"));
                     return 1;
                 }
             };
@@ -223,7 +295,7 @@ fn status(json: bool) -> i32 {
                         match serde_json::to_string(&status) {
                             Ok(text) => print_line(&text),
                             Err(err) => {
-                                eprintln!("status failed: {err}");
+                                eprint_line(&format!("status failed: {err}"));
                                 return 1;
                             }
                         }
@@ -252,7 +324,7 @@ fn status(json: bool) -> i32 {
                     0
                 }
                 Err(err) => {
-                    eprintln!("status failed: {err}");
+                    eprint_line(&format!("status failed: {err}"));
                     1
                 }
             }
@@ -266,7 +338,7 @@ fn rescan(root: Option<&str>) -> i32 {
             let client = match DbusClient::connect().await {
                 Ok(client) => client,
                 Err(err) => {
-                    eprintln!("cannot connect to the D-Bus interface: {err}");
+                    eprint_line(&format!("cannot connect to the D-Bus interface: {err}"));
                     return 1;
                 }
             };
@@ -276,10 +348,23 @@ fn rescan(root: Option<&str>) -> i32 {
                         Some(root) => print_line(&format!("{added} entries added under {root}")),
                         None => print_line(&format!("{added} entries added")),
                     }
+                    // Traversal failures are recorded in the status, not in
+                    // the rescan return value: "N entries added" with silent
+                    // read errors would read as a clean success. Point at the
+                    // recorded count when it is non-zero.
+                    if let Ok(status) = client.status().await {
+                        let errors = status
+                            .get("scan_errors")
+                            .and_then(|v| v.parse::<u64>().ok())
+                            .unwrap_or(0);
+                        if errors > 0 {
+                            print_summary(&format!("{errors} scan error(s); see omavry status"));
+                        }
+                    }
                     0
                 }
                 Err(err) => {
-                    eprintln!("rescan failed: {err}");
+                    eprint_line(&format!("rescan failed: {err}"));
                     1
                 }
             }
@@ -293,7 +378,7 @@ fn volumes(json: bool) -> i32 {
             let client = match DbusClient::connect().await {
                 Ok(client) => client,
                 Err(err) => {
-                    eprintln!("cannot connect to the D-Bus interface: {err}");
+                    eprint_line(&format!("cannot connect to the D-Bus interface: {err}"));
                     return 1;
                 }
             };
@@ -303,7 +388,7 @@ fn volumes(json: bool) -> i32 {
                         match serde_json::to_string(&volumes) {
                             Ok(text) => print_line(&text),
                             Err(err) => {
-                                eprintln!("volumes failed: {err}");
+                                eprint_line(&format!("volumes failed: {err}"));
                                 return 1;
                             }
                         }
@@ -320,7 +405,7 @@ fn volumes(json: bool) -> i32 {
                     0
                 }
                 Err(err) => {
-                    eprintln!("volumes failed: {err}");
+                    eprint_line(&format!("volumes failed: {err}"));
                     1
                 }
             }
@@ -334,7 +419,7 @@ fn mount_volume(device: &str) -> i32 {
             let client = match DbusClient::connect().await {
                 Ok(client) => client,
                 Err(err) => {
-                    eprintln!("cannot connect to the D-Bus interface: {err}");
+                    eprint_line(&format!("cannot connect to the D-Bus interface: {err}"));
                     return 1;
                 }
             };
@@ -344,7 +429,18 @@ fn mount_volume(device: &str) -> i32 {
                     0
                 }
                 Err(err) => {
-                    eprintln!("mount failed: {err}");
+                    eprint_line(&format!("mount failed: {err}"));
+                    if is_method_timeout(&err) {
+                        // The daemon indexes the mounted volume INLINE in
+                        // this call; the 600 s client timeout can fire while
+                        // that walk is still running. The mount itself
+                        // succeeded — only the reply was not seen.
+                        eprint_line(
+                            "the daemon is still working (the client method timeout \
+                             fired); the volume is likely mounted and will be \
+                             indexed when the daemon finishes — check 'omavry status'",
+                        );
+                    }
                     1
                 }
             }
@@ -358,14 +454,14 @@ fn unmount_volume(device: &str) -> i32 {
             let client = match DbusClient::connect().await {
                 Ok(client) => client,
                 Err(err) => {
-                    eprintln!("cannot connect to the D-Bus interface: {err}");
+                    eprint_line(&format!("cannot connect to the D-Bus interface: {err}"));
                     return 1;
                 }
             };
             match client.unmount_volume(device).await {
                 Ok(()) => 0,
                 Err(err) => {
-                    eprintln!("unmount failed: {err}");
+                    eprint_line(&format!("unmount failed: {err}"));
                     1
                 }
             }
@@ -379,7 +475,7 @@ fn mount(uuid: &str) -> i32 {
             let client = match DbusClient::connect().await {
                 Ok(client) => client,
                 Err(err) => {
-                    eprintln!("cannot connect to the D-Bus interface: {err}");
+                    eprint_line(&format!("cannot connect to the D-Bus interface: {err}"));
                     return 1;
                 }
             };
@@ -389,7 +485,7 @@ fn mount(uuid: &str) -> i32 {
                     0
                 }
                 Err(err) => {
-                    eprintln!("mount failed: {err}");
+                    eprint_line(&format!("mount failed: {err}"));
                     1
                 }
             }
@@ -403,7 +499,7 @@ fn config_get(json: bool) -> i32 {
             let client = match DbusClient::connect().await {
                 Ok(client) => client,
                 Err(err) => {
-                    eprintln!("cannot connect to the D-Bus interface: {err}");
+                    eprint_line(&format!("cannot connect to the D-Bus interface: {err}"));
                     return 1;
                 }
             };
@@ -413,7 +509,7 @@ fn config_get(json: bool) -> i32 {
                         match serde_json::to_string(&map) {
                             Ok(text) => print_line(&text),
                             Err(err) => {
-                                eprintln!("config get failed: {err}");
+                                eprint_line(&format!("config get failed: {err}"));
                                 return 1;
                             }
                         }
@@ -427,7 +523,7 @@ fn config_get(json: bool) -> i32 {
                     0
                 }
                 Err(err) => {
-                    eprintln!("config get failed: {err}");
+                    eprint_line(&format!("config get failed: {err}"));
                     1
                 }
             }
@@ -441,14 +537,14 @@ fn config_set(key: &str, value: &str) -> i32 {
             let client = match DbusClient::connect().await {
                 Ok(client) => client,
                 Err(err) => {
-                    eprintln!("cannot connect to the D-Bus interface: {err}");
+                    eprint_line(&format!("cannot connect to the D-Bus interface: {err}"));
                     return 1;
                 }
             };
             match client.set_config(key, value).await {
                 Ok(()) => 0,
                 Err(err) => {
-                    eprintln!("config set failed: {err}");
+                    eprint_line(&format!("config set failed: {err}"));
                     1
                 }
             }
@@ -464,7 +560,7 @@ fn with_runtime<F: FnOnce(&tokio::runtime::Runtime) -> i32>(f: F) -> i32 {
     {
         Ok(runtime) => runtime,
         Err(err) => {
-            eprintln!("failed to start runtime: {err}");
+            eprint_line(&format!("failed to start runtime: {err}"));
             return 1;
         }
     };
@@ -510,5 +606,66 @@ mod tests {
         assert_eq!(format_mib(248_303_253), "236.80");
         assert_eq!(format_mib(0), "0.00");
         assert_eq!(format_mib(1024 * 1024), "1.00");
+    }
+}
+
+#[cfg(test)]
+mod rescan_args_tests {
+    use super::parse_rescan_args;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|a| a.to_string()).collect()
+    }
+
+    #[test]
+    fn no_args_means_all_roots() {
+        assert_eq!(parse_rescan_args(&s(&[])), Ok(None));
+    }
+
+    #[test]
+    fn root_form_both_spellings() {
+        assert_eq!(
+            parse_rescan_args(&s(&["--root", "/data"])),
+            Ok(Some("/data".to_string()))
+        );
+        assert_eq!(
+            parse_rescan_args(&s(&["--root=/data"])),
+            Ok(Some("/data".to_string()))
+        );
+    }
+
+    #[test]
+    fn missing_root_value_is_a_usage_error_not_a_full_rescan() {
+        // `omavry rescan --root` used to silently rescan EVERYTHING (the
+        // daemon's empty root = all roots) with exit 0.
+        let err = parse_rescan_args(&s(&["--root"])).unwrap_err();
+        assert!(err.contains("--root needs a path"), "{err}");
+    }
+
+    #[test]
+    fn a_positional_argument_is_a_usage_error_not_a_full_rescan() {
+        // `omavry rescan /data` (missing --root) used to silently rescan
+        // everything too.
+        let err = parse_rescan_args(&s(&["/data"])).unwrap_err();
+        assert!(err.contains("unexpected argument"), "{err}");
+    }
+
+    #[test]
+    fn an_unknown_flag_is_a_usage_error() {
+        // `omavry rescan --jso` used to be silently ignored (full rescan).
+        assert!(parse_rescan_args(&s(&["--jso"])).is_err());
+    }
+
+    #[test]
+    fn root_twice_is_a_usage_error() {
+        assert!(parse_rescan_args(&s(&["--root=/a", "--root", "/b"])).is_err());
+    }
+
+    #[test]
+    fn an_empty_root_value_is_a_usage_error_not_a_full_rescan() {
+        // The daemon reads an EMPTY root as "all roots": `--root=` (or
+        // `--root ''`) must not become the heaviest mutating operation.
+        assert!(parse_rescan_args(&s(&["--root="])).is_err());
+        assert!(parse_rescan_args(&s(&["--root", ""])).is_err());
     }
 }

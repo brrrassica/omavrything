@@ -94,8 +94,15 @@ pub fn init(level: LogLevel) {
     let _ = RELOAD.set(handle);
 }
 
-/// Change the active log level at runtime. A no-op before [`init`] has run.
+/// Change the active log level at runtime. A no-op before [`init`] has run,
+/// and a no-op while `OMAVRYTHING_LOG` is set: the environment spec outranks
+/// every other source (documented precedence) and may carry per-target
+/// directives (`omavrythingd=debug,zbus=warn`) that a bare level would
+/// silently discard.
 pub fn set_level(level: LogLevel) {
+    if std::env::var("OMAVRYTHING_LOG").is_ok() {
+        return;
+    }
     if let Some(handle) = RELOAD.get() {
         let _ = handle.reload(EnvFilter::new(level.as_str()));
     }

@@ -51,7 +51,14 @@ BarWidget {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: root.query ? ("󰍉  " + root.query) : "󰍉  Search files…"
+    // Truncate the mirrored query: the button's implicitWidth follows its
+    // text, so a long pasted query otherwise overflows its bar section. 24
+    // chars keeps the bar readable; the full query lives in the overlay.
+    text: {
+      if (!root.query) return "󰍉  Search files…"
+      var q = root.query.length > 24 ? root.query.substring(0, 24) + "…" : root.query
+      return "󰍉  " + q
+    }
     tooltipText: "Search files (Super+Alt+Space)"
     horizontalMargin: 10
     onPressed: function(button) {

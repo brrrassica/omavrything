@@ -41,6 +41,31 @@ pub enum IndexEvent {
     },
 }
 
+/// Typed errors for the scan methods (issue #199).
+///
+/// The supersession outcome used to travel as `fdo::Error::Failed` with its
+/// reason inside the message, matched with `contains("superseded")` — a
+/// reworded message would silently break the MountVolume retry. These
+/// variants cross the wire as stable error names
+/// (`tech.alatcerdas.omavrything.<Variant>`), so both the daemon's own
+/// MountVolume retry and any D-Bus client can match them structurally.
+#[derive(Debug, zbus::DBusError)]
+#[zbus(prefix = "tech.alatcerdas.omavrything")]
+enum ScanError {
+    /// A newer scan superseded this one; retry once the newer walk ends.
+    Superseded,
+    /// The daemon is shutting down; do not retry.
+    ShuttingDown,
+    /// The requested root is not an indexed root.
+    UnknownRoot(String),
+    /// The scan walk failed inside the blocking task.
+    Panicked(String),
+    /// Everything else (polkit denial, internal failures), passed through
+    /// with its own error name.
+    #[zbus(error)]
+    ZBus(zbus::Error),
+}
+
 /// The `tech.alatcerdas.omavrything.Manager` interface.
 pub struct Manager {
     index: Arc<IndexManager>,
@@ -182,13 +207,20 @@ impl Manager {
     }
 
     /// Rescan all roots (empty `root`) or a single root; returns entries added.
+    ///
+    /// The error is the typed [`ScanError`]: a superseded rescan reaches the
+    /// client as `tech.alatcerdas.omavrything.Superseded`, not as a generic
+    /// `Failed` whose message would have to be string-matched.
     async fn rescan(
         &self,
         root: String,
         #[zbus(header)] header: zbus::message::Header<'_>,
         #[zbus(connection)] connection: &zbus::Connection,
-    ) -> zbus::fdo::Result<u64> {
-        authorize(&header, connection, polkit::ACTION).await?;
+    ) -> Result<u64, ScanError> {
+        authorize(&header, connection, polkit::ACTION)
+            .await
+            .map_err(zbus::Error::from)
+            .map_err(ScanError::from)?;
         run_rescan(
             Arc::clone(&self.index),
             Arc::clone(&self.config),
@@ -250,13 +282,19 @@ impl Manager {
         // newly excluded paths stop being served without waiting for the next
         // scheduled rescan.
         if key == "excludes" {
-            let _ = run_rescan(
+            if let Err(err) = run_rescan(
                 Arc::clone(&self.index),
                 Arc::clone(&self.config),
                 self.events.clone(),
                 "",
             )
-            .await;
+            .await
+            {
+                // The excludes ARE persisted; only the reconcile walk failed.
+                // Say so loudly instead of silently serving the old coverage
+                // until the next scheduled rescan (mirrors the mount path).
+                warn!(error = %err, "excludes changed but the reconcile rescan failed; the next scheduled rescan will apply them");
+            }
         }
         // Enabling NTFS detection indexes any partitions that are already
         // present; disabling it only records the preference (nothing is
@@ -271,9 +309,16 @@ impl Manager {
             if NTFS_STARTUP_RUNNING.swap(true, Ordering::SeqCst) {
                 return Ok(());
             }
-            let ownership = Arc::new(std::sync::Mutex::new(crate::ntfs::MountOwnership::load(
-                crate::ntfs::default_ownership_path(),
-            )));
+            // The ownership state file is a disk read: keep it off the bus
+            // executor (issue-191 discipline).
+            let ownership_path = crate::ntfs::default_ownership_path();
+            let ownership = Arc::new(std::sync::Mutex::new(
+                tokio::task::spawn_blocking(move || {
+                    crate::ntfs::MountOwnership::load(ownership_path)
+                })
+                .await
+                .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?,
+            ));
             let index = Arc::clone(&self.index);
             let policy = Arc::clone(&self.policy);
             let config = Arc::clone(&self.config);
@@ -495,13 +540,50 @@ impl Manager {
         self.index
             .with_index_mut(|idx| idx.add_root(&mount_point, kind));
         let _indexing = volumes::IndexingGuard::new(&device);
-        run_rescan(
-            Arc::clone(&self.index),
-            Arc::clone(&self.config),
-            self.events.clone(),
-            &mount_point.display().to_string(),
-        )
-        .await?;
+        // The targeted rescan of this mount can be superseded by any other
+        // scan winning the generation (an explicit Rescan, a concurrent
+        // SetConfig("excludes") — which always rescans — a second concurrent
+        // mount, or the watcher's overflow recovery). Failing the MOUNT for
+        // that would: report an error after the volume is already mounted,
+        // skip remember_volume (the volume is forgotten across restarts),
+        // and — worst — leave the volume's existing entries unindexed
+        // forever: full rescans drop /run/media roots and the watcher only
+        // sees events from now on. Retry a bounded number of times — every
+        // retry bumps the generation itself, so it takes the walk slot as
+        // soon as the current walk yields — and if it still cannot win,
+        // log loudly and finish the mount anyway.
+        let target = mount_point.display().to_string();
+        let mut indexed = false;
+        for attempt in 0..10u32 {
+            match run_rescan(
+                Arc::clone(&self.index),
+                Arc::clone(&self.config),
+                self.events.clone(),
+                &target,
+            )
+            .await
+            {
+                Ok(_) => {
+                    indexed = true;
+                    break;
+                }
+                // Structural supersession match (issue #199): the typed
+                // error replaced an `err.to_string().contains("superseded")`
+                // probe whose breakage a reworded message would have hidden.
+                Err(ScanError::Superseded) => {
+                    warn!(device = %device.display(), attempt, "mount rescan superseded; retrying");
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+                Err(err) => return Err(zbus::fdo::Error::Failed(err.to_string())),
+            }
+        }
+        if !indexed {
+            error!(
+                device = %device.display(),
+                root = %target,
+                "mount rescan repeatedly superseded; the volume's existing entries are not indexed — run 'omavry rescan --root <mount point>' once the other scan finishes"
+            );
+        }
         // Remember the stable filesystem UUID, not the volatile device path
         // (marketplace finding, 2026-12-04). A volume whose filesystem has no
         // UUID has no stable identifier and is not remembered: a path-only
@@ -614,7 +696,15 @@ impl Manager {
     ) -> zbus::fdo::Result<()> {
         authorize(&header, connection, polkit::ACTION).await?;
         let device = PathBuf::from(device);
-        let Some(mount_point) = volumes::existing_mount_point(&device) else {
+        // /proc/mounts is a file read: keep it off the bus executor (the
+        // issue-191 discipline — every blocking call in an async method goes
+        // to spawn_blocking).
+        let probe_device = device.clone();
+        let mount_point =
+            tokio::task::spawn_blocking(move || volumes::existing_mount_point(&probe_device))
+                .await
+                .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+        let Some(mount_point) = mount_point else {
             return Ok(());
         };
         let unmount_device = device.clone();
@@ -691,16 +781,14 @@ async fn run_rescan(
     config: Arc<SharedConfig>,
     events: UnboundedSender<IndexEvent>,
     root: &str,
-) -> zbus::fdo::Result<u64> {
+) -> Result<u64, ScanError> {
     if !root.is_empty() {
         let known = index
             .roots()
             .iter()
             .any(|r| r.path.as_path() == Path::new(root));
         if !known {
-            return Err(zbus::fdo::Error::InvalidArgs(format!(
-                "unknown root: {root}"
-            )));
+            return Err(ScanError::UnknownRoot(root.to_string()));
         }
     }
 
@@ -714,8 +802,7 @@ async fn run_rescan(
     // flag and the error bookkeeping (a superseded scan exiting later must
     // not clear `scanning` while the newer walk runs, nor wipe its error
     // sample).
-    let generation = config.bump_scan_generation();
-    config.set_scanning(true);
+    let generation = config.begin_scan();
 
     let root = root.to_string();
     let task_index = Arc::clone(&index);
@@ -747,41 +834,75 @@ async fn run_rescan(
         if cancel.cancelled() {
             // Superseded or shutting down: discard the partial plan. The
             // caller tells the user via the returned error; the error
-            // bookkeeping stays with whichever scan is still current.
-            return Err(zbus::fdo::Error::Failed(
-                "rescan superseded or daemon shutting down".into(),
-            ));
+            // bookkeeping stays with whichever scan is still current. The
+            // two outcomes are distinct so callers can react differently —
+            // a superseded scan is worth retrying (the newer walk will end
+            // and free the slot), a shutdown is not.
+            let superseded = task_config
+                .generation_cell()
+                .load(std::sync::atomic::Ordering::Relaxed)
+                != generation;
+            return Err(if superseded {
+                ScanError::Superseded
+            } else {
+                ScanError::ShuttingDown
+            });
         }
-        let report = task_index.with_index_mut(|idx| apply_rescan(idx, plan));
-        task_config.set_last_scan_errors(report.errors, report.error_paths.clone());
+        let report = task_index.with_index_mut(|idx| {
+            // Re-check UNDER the lock, fused with the apply (mirrors
+            // rescan_roots in main.rs): a bump landing between the walk's
+            // last cancellation check and this lock must not apply a stale
+            // plan or record its bookkeeping. The lock makes the decision
+            // atomic against every other applier, so the newest generation's
+            // plan always lands last.
+            if cancel.cancelled() {
+                return None;
+            }
+            let report = apply_rescan(idx, plan);
+            // Only the scan that is STILL the current generation (decided
+            // under the same lock as the apply) owns the error bookkeeping:
+            // an unguarded set would wipe the newer walk's error sample with
+            // a partial-walk one.
+            task_config.set_last_scan_errors(report.errors, report.error_paths.clone());
+            Some(report)
+        });
+        let report = match report {
+            Some(report) => report,
+            None => {
+                // Superseded or shutting down in the check→lock window: the
+                // same distinct outcomes as the pre-apply check above (a
+                // superseded scan is worth retrying, a shutdown is not).
+                let superseded = task_config
+                    .generation_cell()
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    != generation;
+                return Err(if superseded {
+                    ScanError::Superseded
+                } else {
+                    ScanError::ShuttingDown
+                });
+            }
+        };
         Ok((report.entries as u64, report.errors as u64))
     })
     .await
     // A panic inside the blocking task (JoinError) must not be reported as a
     // successful "0 entries added": the caller would conclude the index is
-    // reconciled when it may not be. Surface it as a D-Bus error.
+    // reconciled when it may not be. Surface it as a typed scan error.
     .unwrap_or_else(|join_err| {
         error!(error = %join_err, "rescan task panicked");
-        Err(zbus::fdo::Error::Failed("rescan task panicked".into()))
+        Err(ScanError::Panicked("rescan task panicked".into()))
     });
 
     // Only the scan that is STILL the current generation owns the flag: a
     // superseded scan exiting late must not report scanning=false while the
-    // newer walk is still running.
-    if config
-        .generation_cell()
-        .load(std::sync::atomic::Ordering::Relaxed)
-        == generation
-    {
-        config.set_scanning(false);
-    }
+    // newer walk is still running. (The error sample was recorded under the
+    // index lock, fused with the apply.)
+    config.release_scan_flag(generation);
     // A rescan is user-driven (the control interface or a volume mount), so it
     // counts as activity and restarts the idle-eviction timer.
     index.touch();
-    if let Err(err) = &added {
-        return Err(err.clone());
-    }
-    let (added, errors) = added.unwrap();
+    let (added, errors) = added?;
     let entries = index.len() as u64;
     let _ = events.send(IndexEvent::ScanProgress {
         phase: "done".into(),
@@ -870,51 +991,80 @@ pub fn run(
     };
 
     runtime.block_on(async move {
-        let connection = match zbus::Connection::system().await {
-            Ok(connection) => connection,
-            Err(e) => {
-                warn!(error = %e, "dbus: cannot connect to the system bus");
-                return;
-            }
-        };
-
-        let manager = Manager::new(index, config, started, event_tx, policy);
-        if let Err(e) = connection.object_server().at(OBJECT_PATH, manager).await {
-            error!(error = %e, "dbus: failed to register object");
-            return;
-        }
-        if let Err(e) = connection.request_name(SERVICE_NAME).await {
-            error!(service = SERVICE_NAME, error = %e, "dbus: failed to request name");
-            return;
-        }
-        info!(service = SERVICE_NAME, path = OBJECT_PATH, "dbus: serving");
-
-        let iface = match connection
-            .object_server()
-            .interface::<_, Manager>(OBJECT_PATH)
-            .await
-        {
-            Ok(iface) => iface,
-            Err(e) => {
-                error!(error = %e, "dbus: interface lookup failed");
-                return;
-            }
-        };
-
-        while let Some(event) = events.recv().await {
-            match event {
-                IndexEvent::Changed { entries } => {
-                    let _ = Manager::index_changed(iface.signal_emitter(), entries).await;
+        // The bus can be absent at boot (ordering) or mid-flight (a dbus or
+        // polkit package update restarts the broker and tears the connection
+        // down with it — a fresh daemon then stayed bus-less until a manual
+        // `systemctl restart omavrythingd`). Retry connect → register →
+        // request_name until it succeeds or the daemon shuts down; the socket
+        // search path is unaffected meanwhile.
+        loop {
+            let connection = match zbus::Connection::system().await {
+                Ok(connection) => connection,
+                Err(e) => {
+                    warn!(error = %e, "dbus: cannot connect to the system bus");
+                    if config.shutting_down() {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                    continue;
                 }
-                IndexEvent::ScanProgress {
-                    phase,
-                    entries,
-                    errors,
-                } => {
-                    let _ = Manager::scan_progress(iface.signal_emitter(), phase, entries, errors)
-                        .await;
+            };
+
+            let manager = Manager::new(
+                Arc::clone(&index),
+                Arc::clone(&config),
+                started,
+                event_tx.clone(),
+                Arc::clone(&policy),
+            );
+            if let Err(e) = connection.object_server().at(OBJECT_PATH, manager).await {
+                error!(error = %e, "dbus: failed to register object");
+                if config.shutting_down() {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                continue;
+            }
+            if let Err(e) = connection.request_name(SERVICE_NAME).await {
+                error!(service = SERVICE_NAME, error = %e, "dbus: failed to request name");
+                if config.shutting_down() {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                continue;
+            }
+            info!(service = SERVICE_NAME, path = OBJECT_PATH, "dbus: serving");
+
+            let iface = match connection
+                .object_server()
+                .interface::<_, Manager>(OBJECT_PATH)
+                .await
+            {
+                Ok(iface) => iface,
+                Err(e) => {
+                    error!(error = %e, "dbus: interface lookup failed");
+                    return;
+                }
+            };
+
+            while let Some(event) = events.recv().await {
+                match event {
+                    IndexEvent::Changed { entries } => {
+                        let _ = Manager::index_changed(iface.signal_emitter(), entries).await;
+                    }
+                    IndexEvent::ScanProgress {
+                        phase,
+                        entries,
+                        errors,
+                    } => {
+                        let _ =
+                            Manager::scan_progress(iface.signal_emitter(), phase, entries, errors)
+                                .await;
+                    }
                 }
             }
+            // The events channel closed (shutdown): done, do not reconnect.
+            return;
         }
     });
 }
@@ -967,6 +1117,11 @@ mod tests {
         let err = run_rescan(Arc::clone(&index), config, tx, "/unknown")
             .await
             .unwrap_err();
-        assert!(matches!(err, zbus::fdo::Error::InvalidArgs(_)));
+        // Issue #199: the unknown-root rejection is typed, not a generic
+        // InvalidArgs whose meaning lives only in its message.
+        assert!(
+            matches!(err, ScanError::UnknownRoot(ref root) if root == "/unknown"),
+            "{err:?}"
+        );
     }
 }

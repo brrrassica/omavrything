@@ -5,8 +5,11 @@ structured events to stderr, which journald captures for the system service.
 
 ```sh
 journalctl -u omavrythingd -f          # system service
-tail -f "${XDG_STATE_HOME:-$HOME/.local/state}/omavrything/daemon.log"  # user-run daemon
+tail -f "${XDG_STATE_HOME:-$HOME/.local/state}/omavrything/daemon.log"  # a daemon started by scripts/restart-all.sh
 ```
+
+(A daemon run in the foreground by `scripts/run-daemon.sh` logs to the
+terminal, not to that file.)
 
 The default log level is `error`, so a healthy daemon is quiet. Raise the
 verbosity with `--log-level info` (or `debug`), the `log_level` config key, or
@@ -61,7 +64,13 @@ allowed to connect.
 
    Group membership only applies to **new** sessions: log out and back in. The
    installer also applies a socket ACL for the current session, so the widget
-   works immediately without a re-login.
+   works immediately after the install — but that ACL dies with the session
+   and is **not** reapplied when the daemon restarts later (the panel's
+   "Restart daemon", an installer re-run, or systemd reviving the service).
+   If you are not in the `omavrything` group, every daemon restart leaves
+   search dead for the rest of the session and the panel says
+   "Installed — access restricted: log out and back in". The durable fix is
+   the group membership above.
 
 4. **A stale root-owned socket or lock.** If the daemon was once run as root, the
    socket and its `<socket>.lock` file are root-owned and a user-run daemon
@@ -309,8 +318,12 @@ omarchy-shell tech.alatcerdas.omavrything ping
 **Symptom:** after `omarchy plugin add … --enable`, the widget shows "Search
 daemon unavailable" and no authentication dialog appears.
 
-The plugin self-provisions the system daemon on first start by running
-`scripts/bootstrap.sh`, which escalates with `pkexec`. That needs a **polkit
+Nothing is wrong yet: **the plugin never prompts on its own.** Installing the
+system daemon is an explicit action — open the search overlay (click the bar
+widget or press the hotkey), open the settings panel, and click the
+**System daemon** row ("Not installed — click to set up"; or run
+`omarchy-shell tech.alatcerdas.omavrything setup`). Only THAT raises the pkexec
+prompt, which needs a **polkit
 authentication agent** running in the session. Omarchy ships one as a shell
 plugin (`omarchy.polkit`); it runs inside the `omarchy-shell` process, so it does
 **not** appear as a separate process in `pgrep` — do not conclude "no agent" from
@@ -382,6 +395,33 @@ never becomes available.
    scripts/doctor.sh
    ```
 
+## Re-anchoring the privileged installer (bootstrap exits 124/125)
+
+The plugin bootstrap escalates through the root-owned
+`/usr/lib/omavrything/privileged-install` launcher, which only runs an
+installer whose SHA-256 is anchored for the plugin's version (see
+[ADR-020](decisions.md#adr-020--the-plugin-escalation-runs-a-root-owned-digest-anchored-launcher)).
+Two refusals are possible:
+
+- **Exit 124 — "no anchored installer digest for version X".** The installed
+  system package (or last manual install) predates the plugin tree, so the
+  launcher has no digest pin for the version asking to run. Re-anchor by
+  updating the system package (`pacman -Syu` for AUR installs), or run the
+  manual installer once from the updated tree — a root moment, which installs
+  the launcher and the fresh digest pin:
+
+  ```sh
+  sudo scripts/install.sh          # from the updated checkout or archive
+  ```
+
+  Afterwards the plugin flow works again for that version.
+
+- **Exit 125 — "does not match the anchored digest".** The plugin tree's
+  `install.sh` is not the reviewed source the anchor was recorded from. Do
+  not retry; re-install the plugin from a trusted source, and investigate the
+  tree (a plugin directory that changed underneath you is the threat this
+  check exists for).
+
 ## The daemon will not start
 
 - **`Address already in use` / lock held.** Another daemon owns the socket. Stop
@@ -390,7 +430,8 @@ never becomes available.
   lock is blocking a user-run daemon; remove it with `sudo` (see above). The
   system service uses `/run/omavrything` and `/var/lib/omavrything`, created by
   the installer and the tmpfiles.d drop-in (not `RuntimeDirectory=`/
-  `StateDirectory=`, which would give the service its own mount namespace).
+  `StateDirectory=` — their stop-time cleanup must not interact with the live
+  NTFS mounts under `/run/omavrything/ntfs`).
 - **Config rejected.** Unknown keys in `/etc/omavrything/config.toml` are
   rejected so a typo is reported rather than silently ignored. The error names
   the offending key. See [`daemon.md`](daemon.md#configuration-file) for the

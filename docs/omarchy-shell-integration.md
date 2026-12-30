@@ -94,7 +94,8 @@ QML. See [`troubleshooting.md`](troubleshooting.md#the-search-bar-does-not-appea
 ## Install and enable
 
 The standard path is the marketplace one-liner, which installs and enables the
-plugin and lets it self-provision the system daemon:
+plugin; the system daemon is set up afterwards as an explicit action (next
+section):
 
 ```sh
 omarchy plugin add https://github.com/brrrassica/omavrything.git --enable
@@ -111,23 +112,34 @@ sudo scripts/install.sh
 The bar widget is placed in the center section, right of the `omarchy.clock`
 anchor. The overlay and service are enabled by the same command.
 
-## System-daemon bootstrap (pkexec)
+## System-daemon setup (pkexec) — always an explicit user action
 
-The `service` plugin (`Service.qml`) is loaded at shell startup, so it can
-provision the system daemon before the overlay is ever summoned. On first start,
-if the system daemon is absent, it runs `scripts/bootstrap.sh` once (guarded by
-`bootstrapAttempted`):
+The system daemon is NOT installed automatically. The plugin never raises a
+polkit prompt on its own — not on first start, not on any timer (a deliberate
+rule after the 2026-12-04 marketplace finding: a background process that can
+spawn a root installer unattended is exactly the pattern that got plugins
+pulled from marketplaces). Two explicit triggers exist:
 
-1. `bootstrap.sh` exits immediately if the daemon binary or socket already
-   exists, and is a no-op after a previous dismissal (a marker under
-   `$XDG_CACHE_HOME/omavrything/`).
-2. It locates the daemon binary: the plugin tree (`shell/omavrything/bin/`), then
+1. The search overlay's settings panel: the **System daemon** row, which reads
+   "Not installed — click to set up" (visible while the daemon is unavailable).
+2. The `setup` IPC target:
+
+   ```sh
+   omarchy-shell tech.alatcerdas.omavrything setup
+   ```
+
+Both run `scripts/bootstrap.sh`, which:
+
+1. Exits immediately if the daemon binary or socket already exists (and is a
+   no-op after a previous dismissal — a marker under
+   `$XDG_CACHE_HOME/omavrything/`; `--force` re-raises the prompt).
+2. Locates the daemon binary: the plugin tree (`shell/omavrything/bin/`), then
    `bin/`, then `scripts/fetch-daemon.sh`, which downloads the release asset
    `omavrything-<version>-<arch>.zip` and verifies it against a SHA-256 digest
    pinned in the reviewed source (`scripts/daemon-checksums.txt`). The installer
    re-verifies the binaries against the per-binary digests in the same file
    before installing them as root.
-3. It escalates with `pkexec <plugin>/scripts/install.sh --from-plugin --bindir
+3. Escalates with `pkexec <plugin>/scripts/install.sh --from-plugin --bindir
    <dir>`. `pkexec` uses the default `org.freedesktop.policykit.exec` action, so
    no custom `.policy` file is needed for the first run. The Omarchy polkit agent
    (`omarchy.polkit`, a shell plugin) shows the GUI authentication dialog; the
@@ -135,11 +147,6 @@ if the system daemon is absent, it runs `scripts/bootstrap.sh` once (guarded by
 
 Exit codes: `126` means the prompt was dismissed (a marker is written so it does
 not recur on every shell restart), `127` means the installer could not be run.
-The `setup` IPC retries with `--force`:
-
-```sh
-omarchy-shell tech.alatcerdas.omavrything setup
-```
 
 `Service.qml` resolves its own directory with `Qt.resolvedUrl(".")` (the idiom
 Omarchy's own plugins use), with a `$HOME/.config/omarchy/plugins/...` fallback.
@@ -160,7 +167,9 @@ Wayland transfer with no aggregate byte limit and no total deadline, so a
 streaming clipboard owner could stall or exhaust the shared shell with no paste
 action and no field focus. Gating the input on the open state only removed it
 while the window was hidden; the class remained while the overlay was open. A
-custom input has no clipboard connection at all, so the class cannot recur. The
+custom input has no AMBIENT clipboard connection — the only clipboard read is
+the explicit, bounded Ctrl+V path (see SearchOverlay.qml: `timeout 1`, 8 KiB
+cap, plain text only) — so the class cannot recur. The
 field is still created lazily by a `Loader` gated on the overlay's open state,
 and torn down on close.
 
@@ -215,6 +224,7 @@ predictable path in a world-writable directory would let another local user
 pre-create the file as a symlink (the overlay would then overwrite the link
 target with the query) or feed the bar arbitrary content. When
 `XDG_RUNTIME_DIR` is unset — which a Wayland session never does — the mirror is
-disabled rather than made world-writable. (The daemon socket keeps its `/tmp`
-fallback to stay consistent with the daemon and CLI; that is a separate,
-cross-cutting concern.)
+disabled rather than made world-writable. (The daemon socket has no `/tmp`
+fallback either: the CLI fails closed on a world-writable parent, and the
+daemon refuses a world-writable socket directory outright — see
+docs/troubleshooting.md.)

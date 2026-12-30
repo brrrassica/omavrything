@@ -52,11 +52,18 @@ conflicts=0
 while IFS= read -r line; do
   # Skip blanks and comments from the generated file.
   [[ -z "${line//[[:space:]]/}" || "$line" == \#* ]] && continue
-  digest="${line%% *}"
-  name="${line#*  }"
-  # A well-formed pin line is "<64 hex>  <name>".
-  [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || continue
-  [[ -n "$name" ]] || continue
+  # A well-formed pin line is "<64 hex>  <name>" — sha256sum's text-mode
+  # output, two-space separator, name without spaces. This validation matters
+  # more than it looks: the old digest/name split assumed the separator but
+  # only checked the digest, so a single-space line made
+  # `name="<digest> <name>"` — and line 81 appended that malformed entry to
+  # the TRUST ANCHOR fetch-daemon.sh verifies against.
+  if [[ ! "$line" =~ ^([0-9a-f]{64})[[:space:]][[:space:]]([^[:space:]]+)$ ]]; then
+    echo "warning: skipping malformed line in $src: $line" >&2
+    continue
+  fi
+  digest="${BASH_REMATCH[1]}"
+  name="${BASH_REMATCH[2]}"
 
   # Already present with the same digest: nothing to do (idempotent).
   if awk -v d="$digest" -v n="$name" \

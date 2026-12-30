@@ -36,7 +36,8 @@ use omavrything_core::index::Index;
 use omavrything_core::live::FsEvent;
 use omavrything_core::protocol::{IndexState, Method, Response, ResultItem, parse_request};
 use omavrything_core::scan::{
-    ScanCancel, ScanConfig, ScanReport, apply_rescan, plan_rescan_cancellable, scan, scan_subtree,
+    ScanCancel, ScanConfig, ScanReport, apply_rescan, plan_rescan_cancellable, plan_subtree_rescan,
+    scan,
 };
 use omavrything_core::snapshot::{self, WarmStart};
 use omavrything_core::watch::Watcher;
@@ -64,6 +65,17 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// in a blocking `write`, holding one of the limited client slots and denying
 /// socket search to other users.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How often an established connection re-runs `peer_allowed` (issue #200).
+///
+/// Authorization is decided at accept; `SO_PEERCRED` is connect-time, so a
+/// user revoked from the `omavrything` group (or whose socket ACL was
+/// cleared) would keep search access for as long as their established
+/// connection lives — the 30 s timeouts only fire on inactivity. Each
+/// connection re-checks at most this often: the NSS lookups (`getpwuid_r`,
+/// `getgrouplist`) cost milliseconds and a client bursts requests per
+/// keystroke, so a per-request check would pay them for no exposure gain.
+/// `peer_allowed` short-circuits root and the daemon's own uid without NSS.
+const REAUTHZ_INTERVAL: Duration = Duration::from_secs(5);
 /// How long the watcher blocks waiting for events before checking pending moves.
 const WATCH_POLL: Duration = Duration::from_millis(500);
 // Minimum spacing between overflow-triggered full rescans: a rescan walk
@@ -237,6 +249,24 @@ fn main() {
     // second invocation that lost the lock never got here, so it cannot have
     // unlinked the running daemon's socket.
     remove_stale_socket(&args.socket);
+    // Issue #201: the per-socket singleton does not exclude an instance
+    // started with a custom --socket, and both would operate the fixed
+    // private-mount root — the newcomer's startup reconciliation or shutdown
+    // sweep would lazy-unmount the running instance's live read-only NTFS
+    // mounts. A second flock inside the root excludes every instance that can
+    // touch the root, whatever its socket. Held for the process lifetime.
+    let _mount_root_lock = match ntfs::acquire_mount_root_lock() {
+        Ok(Some(file)) => Some(file),
+        Ok(None) => None,
+        Err(err) => {
+            error!(
+                error = %err,
+                "cannot acquire the private-mount root lock: another omavrythingd \
+                 is using it, or the lock path is not usable"
+            );
+            std::process::exit(1);
+        }
+    };
     let listener = match UnixListener::bind(&args.socket) {
         Ok(listener) => listener,
         Err(err) => {
@@ -275,8 +305,10 @@ fn main() {
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
-                match peer::peer_cred(&stream) {
-                    Some(cred) if peer::peer_allowed(&cred, allowed_gid) => {}
+                // The allowed peer's credentials are kept: `serve` re-checks
+                // authorization on a timer (issue #200).
+                let cred = match peer::peer_cred(&stream) {
+                    Some(cred) if peer::peer_allowed(&cred, allowed_gid) => cred,
                     Some(cred) => {
                         warn!(
                             uid = cred.uid,
@@ -292,7 +324,7 @@ fn main() {
                         drop(stream);
                         continue;
                     }
-                }
+                };
                 if active.load(Ordering::Relaxed) >= MAX_CONNECTIONS {
                     warn!("connection limit reached; dropping client");
                     drop(stream);
@@ -318,7 +350,7 @@ fn main() {
                         // job-runner defence (`contain_panic`) so one bad
                         // request never kills the connection thread at all.
                         let _guard = SlotGuard { active: &active };
-                        let _ = contain_panic(|| serve(stream, index, profile));
+                        let _ = contain_panic(|| serve(stream, index, profile, cred, allowed_gid));
                     }) {
                     Ok(_join) => {}
                     Err(err) => {
@@ -707,7 +739,16 @@ fn prepare_socket(path: &Path) -> io::Result<()> {
         let (uid, gid) = match peer::group_gid(SOCKET_GROUP) {
             Some(gid) => (u32::MAX, gid),
             None => match sudo_invoker() {
-                Some(owner) => owner,
+                Some(owner) => {
+                    // No `omavrything` group exists: the invoker's SUDO_GID is
+                    // their PRIMARY group, which on some hosts is shared by
+                    // every user (a common `users` group) — 0660 would then
+                    // admit all of them at the kernel gate. On this fallback
+                    // path the socket serves the invoking session alone, so
+                    // mode 0600.
+                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+                    owner
+                }
                 None => return Ok(()),
             },
         };
@@ -780,20 +821,56 @@ fn with_lock_suffix(path: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// Cached system-bus connection for the login1 idle-hint query (issue #202).
+///
+/// The scheduler polls `IdleHint` every 5 s while the local monitor reports
+/// idle; opening a fresh `Connection::system()` per poll meant a full D-Bus
+/// handshake (auth + Hello) per poll on the machine's idle path. The
+/// connection is created and used only from the scheduler thread's runtime
+/// (the single `login1_idle_hint` call site), so the cached handle's internal
+/// tasks always have the same reactor. A broker restart (a dbus or polkit
+/// package update) tears the connection down; the property error then
+/// invalidates the cache and one fresh connect is attempted in the same
+/// poll. A failing connect leaves the cache empty and the next poll retries —
+/// the 5 s poll cadence is the reconnect backoff, mirroring the D-Bus
+/// service's own reconnect loop (dbus.rs).
+static LOGIN1_BUS: Mutex<Option<zbus::Connection>> = Mutex::new(None);
+
+/// Read `IdleHint` from login1 over an existing connection.
+async fn query_login1_idle_hint(connection: &zbus::Connection) -> Option<bool> {
+    let proxy = zbus::Proxy::new(
+        connection,
+        "org.freedesktop.login1",
+        "/org/freedesktop/login1",
+        "org.freedesktop.login1.Manager",
+    )
+    .await
+    .ok()?;
+    proxy.get_property::<bool>("IdleHint").await.ok()
+}
+
 /// Query the systemd login1 idle hint. Returns `None` when login1 is
 /// unavailable, in which case the caller must not treat it as a veto.
 fn login1_idle_hint(rt: &tokio::runtime::Runtime) -> Option<bool> {
     rt.block_on(async {
+        // Fast path: reuse the cached connection. On a property error the
+        // connection stays taken (dead) and one fresh connect is attempted
+        // below, in this poll.
+        let cached = LOGIN1_BUS.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(connection) = cached {
+            if let Some(idle) = query_login1_idle_hint(&connection).await {
+                if let Ok(mut slot) = LOGIN1_BUS.lock() {
+                    *slot = Some(connection);
+                }
+                return Some(idle);
+            }
+        }
         let connection = zbus::Connection::system().await.ok()?;
-        let proxy = zbus::Proxy::new(
-            &connection,
-            "org.freedesktop.login1",
-            "/org/freedesktop/login1",
-            "org.freedesktop.login1.Manager",
-        )
-        .await
-        .ok()?;
-        proxy.get_property::<bool>("IdleHint").await.ok()
+        let idle = query_login1_idle_hint(&connection).await?;
+        if let Ok(mut slot) = LOGIN1_BUS.lock() {
+            *slot = Some(connection);
+        }
+        Some(idle)
     })
 }
 
@@ -809,9 +886,7 @@ fn watch_new_roots(watcher: &mut Watcher, index: &IndexManager, known: &mut Hash
         if !known.insert(path.clone()) {
             continue;
         }
-        if let Err(err) = watcher.watch_dir(&path) {
-            warn!(path = %path.display(), error = %err, "watch failed");
-        }
+        watcher.watch_dir(&path);
     }
 }
 
@@ -826,7 +901,7 @@ fn watch_created_dir(watcher: &mut Watcher, path: &Path) {
         .map(|m| m.is_dir())
         .unwrap_or(false);
     if is_dir {
-        let _ = watcher.watch_dir(path);
+        watcher.watch_dir(path);
     }
 }
 
@@ -882,13 +957,7 @@ fn run_watcher(
             watcher.clear_failed();
             for root in index.roots() {
                 let path = root.path.clone();
-                if let Err(err) = watcher.watch_dir(&path) {
-                    warn!(
-                        path = %path.display(),
-                        error = %err,
-                        "watch failed after excludes change"
-                    );
-                }
+                watcher.watch_dir(&path);
             }
             // Publish unconditionally: the re-walk re-attempted every watch,
             // so the failure set may have changed without growing (a healed
@@ -947,9 +1016,7 @@ fn run_watcher(
                         watcher.clear_failed();
                         for root in index.roots() {
                             let path = root.path.clone();
-                            if let Err(err) = watcher.watch_dir(&path) {
-                                warn!(path = %path.display(), error = %err, "watch failed after overflow rescan");
-                            }
+                            watcher.watch_dir(&path);
                         }
                         // Publish unconditionally: the re-walk re-attempted
                         // every watch, so the failure SET may have changed
@@ -993,7 +1060,21 @@ fn run_watcher(
                 let _ = events.send(IndexEvent::Changed { entries });
             }
             Err(err) => {
+                // A single transient read error (EINTR lands here when it
+                // races the read, EAGAIN on a spurious wake) used to kill
+                // the watch thread for the daemon's whole lifetime: live
+                // updates silently stopped after one log line. Retry on
+                // the transient kinds; a persistent failure still breaks,
+                // and the periodic/idle rescans remain the backstop.
                 error!(error = %err, "inotify read error");
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::Interrupted
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                ) {
+                    continue;
+                }
                 break;
             }
         }
@@ -1017,11 +1098,10 @@ fn rescan_roots(
         errors: 0,
     });
     // Participate in the A3 supersession protocol like the D-Bus rescan:
-    // bumping the generation stops any walk already running (no two full
-    // walks doubling the I/O), and marks this one as the scan the status flag
-    // describes.
-    let generation = config.bump_scan_generation();
-    config.set_scanning(true);
+    // begin_scan bumps the generation (stopping any walk already running —
+    // no two full walks doubling the I/O) and raises the status flag as one
+    // mutex-tied step, so the flag cannot be stranded by a preemption.
+    let generation = config.begin_scan();
     let scan = config.scan();
     // A3: the walk stops promptly on shutdown or when a newer rescan
     // supersedes this one.
@@ -1031,31 +1111,39 @@ fn rescan_roots(
     // the whole index (which doubled peak memory).
     let plan = plan_rescan_cancellable(&scan, Some(&cancel));
     let cancelled = cancel.cancelled();
-    let superseded = config.generation_cell().load(Ordering::Relaxed) != generation;
-    let (report, entries) = if cancelled {
+    let (report, entries, applied) = if cancelled {
         warn!("rescan superseded or shutting down; discarding the partial plan");
-        (ScanReport::default(), index.len() as u64)
+        (ScanReport::default(), index.len() as u64, false)
     } else {
         index.with_index_mut(|idx| {
+            // Re-check UNDER the lock, fused with the apply: a generation bump
+            // landing between the walk's last cancellation check and this lock
+            // must not let the stale plan win the apply. The lock makes the
+            // decision atomic against every other applier, so the newest
+            // generation's plan always lands last.
+            if cancel.cancelled() {
+                return (ScanReport::default(), idx.len() as u64, false);
+            }
             let report = apply_rescan(idx, plan);
             // A rescan tombstones stale records and appends the new
             // entries; drop the tombstones once they dominate, then
             // reclaim the doubled capacity (rc6 RSS spike).
             idx.compact_if_needed();
             idx.shrink();
-            (report, idx.len() as u64)
+            (report, idx.len() as u64, true)
         })
     };
     // Only the scan that is STILL the current generation owns the status flag
     // and the error bookkeeping: a superseded walk exiting later must not
     // clear `scanning` while the newer walk runs, nor wipe the newer scan's
-    // error sample with an empty default report.
-    if !cancelled && !superseded {
-        config.set_scanning(false);
-        config.set_last_scan_errors(report.errors, report.error_paths.clone());
-    } else if !superseded {
-        // Cancelled but still current (shutdown path): release the flag.
-        config.set_scanning(false);
+    // error sample with an empty default report. `applied` was decided under
+    // the lock together with the apply itself, so the decision sees every
+    // bump that landed during the lock wait.
+    if applied {
+        config.finish_scan(generation, report.errors, report.error_paths.clone());
+    } else if config.shutting_down() {
+        // Cancelled by shutdown while still current: release the flag.
+        config.release_scan_flag(generation);
     }
     trim_heap();
     if !report.error_paths.is_empty() {
@@ -1104,9 +1192,16 @@ fn run_scheduler(
         }
         scheduler.set_interval(Duration::from_secs(interval));
         // The login1 hint is a secondary signal: when unavailable it does not
-        // veto a rescan.
-        let login1_idle = rt.as_ref().and_then(login1_idle_hint).unwrap_or(true);
-        let idle = monitor.is_idle() && login1_idle;
+        // veto a rescan. Only queried when the LOCAL monitor already says
+        // idle — the hint cannot change the outcome otherwise, and asking it
+        // anyway meant opening a fresh system-bus connection every 5 s poll.
+        let monitor_idle = monitor.is_idle();
+        let login1_idle = if monitor_idle {
+            rt.as_ref().and_then(login1_idle_hint).unwrap_or(true)
+        } else {
+            true
+        };
+        let idle = monitor_idle && login1_idle;
         if scheduler.should_rescan(Instant::now(), idle) {
             info!("idle: rescanning roots");
             rescan_roots(&index, &config, &events);
@@ -1119,18 +1214,37 @@ fn run_scheduler(
             polls = 0;
             let unwatched = config.unwatched();
             if !unwatched.is_empty() && !config.shutting_down() {
-                let scan = config.scan();
-                let entries = index.with_index_mut(|idx| {
-                    for path in &unwatched {
-                        scan_subtree(idx, path, &scan);
-                    }
-                    idx.len() as u64
-                });
-                info!(
-                    subtrees = unwatched.len(),
-                    "targeted rescan of unwatched subtrees"
-                );
-                let _ = events.send(IndexEvent::Changed { entries });
+                // Lock hygiene (the plan/apply split used by rescan_roots):
+                // the traversal runs OUTSIDE the index write lock and only
+                // the reconcile takes it. Walking under the lock stalled
+                // every search for the whole traversal (up to 256 subtrees),
+                // and a SIGTERM arriving mid-walk blocked the shutdown
+                // handler on the same lock until TimeoutStopSec expired and
+                // SIGKILL discarded the shutdown snapshot. This pass does
+                // NOT bump the scan generation — a routine freshness walk
+                // must not supersede a user's rescan — but it YIELDS to one:
+                // the cancel fires when a rescan bumps the generation or
+                // shutdown begins, so a stale plan can never apply.
+                let mut scan = config.scan();
+                scan.roots = unwatched.clone();
+                let cancel = ScanCancel::new(config.generation_cell(), config.shutdown_cell());
+                let plan = plan_subtree_rescan(&scan, &unwatched, Some(&cancel));
+                if !cancel.cancelled() {
+                    let entries = index.with_index_mut(|idx| {
+                        // Re-check UNDER the lock, fused with the apply (see
+                        // rescan_roots): a bump landing during the lock wait
+                        // must not apply a stale plan.
+                        if !cancel.cancelled() {
+                            apply_rescan(idx, plan);
+                        }
+                        idx.len() as u64
+                    });
+                    info!(
+                        subtrees = unwatched.len(),
+                        "targeted rescan of unwatched subtrees"
+                    );
+                    let _ = events.send(IndexEvent::Changed { entries });
+                }
             }
         }
     }
@@ -1477,7 +1591,13 @@ fn install_shutdown_handler(
 ///
 /// When `profile` is set, each search logs a stage-by-stage timing breakdown to
 /// stderr (see `OMAVRYTHING_PROFILE`).
-fn serve(stream: UnixStream, index: Arc<IndexManager>, profile: bool) {
+fn serve(
+    stream: UnixStream,
+    index: Arc<IndexManager>,
+    profile: bool,
+    cred: peer::PeerCred,
+    allowed_gid: Option<libc::gid_t>,
+) {
     let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
     // The write timeout applies to the socket itself, so it also covers the
     // `try_clone`d read half; a stalled reader cannot wedge the reply write.
@@ -1488,6 +1608,9 @@ fn serve(stream: UnixStream, index: Arc<IndexManager>, profile: bool) {
     };
     let mut writer = stream;
     let mut reader = BufReader::new(read_half);
+    // The accept loop already authorized this peer; `last_authz` starts there
+    // so a burst of requests right after connect pays no re-check.
+    let mut last_authz = Instant::now();
 
     loop {
         let line = match read_line_bounded(
@@ -1501,6 +1624,29 @@ fn serve(stream: UnixStream, index: Arc<IndexManager>, profile: bool) {
         };
         if line.trim().is_empty() {
             continue;
+        }
+
+        // Issue #200: re-evaluate group/ACL authorization on a timer, not
+        // once per connection. A peer revoked while connected is answered
+        // with an error and dropped instead of being served by momentum; a
+        // peer still allowed keeps serving. Root and the daemon's own uid
+        // short-circuit in `peer_allowed`, so the common dedicated-service
+        // case pays no NSS cost here.
+        if last_authz.elapsed() >= REAUTHZ_INTERVAL {
+            last_authz = Instant::now();
+            if !peer::peer_allowed(&cred, allowed_gid) {
+                warn!(
+                    uid = cred.uid,
+                    gid = cred.gid,
+                    pid = cred.pid,
+                    "revoking established connection: peer no longer authorized"
+                );
+                let _ = write_response(
+                    &mut writer,
+                    &Response::error("peer authorization revoked; reconnect"),
+                );
+                break;
+            }
         }
 
         let request = match parse_request(line.as_bytes()) {

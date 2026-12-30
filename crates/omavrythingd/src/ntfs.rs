@@ -11,7 +11,10 @@
 //! (re-indexing when it returns).
 
 use std::collections::{HashMap, HashSet};
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -101,9 +104,31 @@ pub fn mount_readonly(
         // (e.g. a udisks2 auto-mount at login) is usually writable. Remounting
         // it changes a mount the daemon does not own, so automatic discovery
         // refuses instead and leaves the desktop's options alone.
-        match pre_existing_mount_action(mount_is_readonly(&mount_point), allow_remount) {
-            PreexistingMount::Use => {}
-            PreexistingMount::Remount => remount_readonly(&mount_point)?,
+        //
+        // `mount_is_readonly` re-reads the mount table: a mount that vanished
+        // between this and the `existing_mount_point` read reports `None`,
+        // which used to fall into `PreexistingMount::Use` and index entries
+        // under a root that no longer existed (issue #203c). A vanished mount
+        // is treated as not-mounted: fall through and make a fresh (private,
+        // read-only) mount, which is also the correct recovery when the table
+        // itself could not be read.
+        let readonly = match mount_is_readonly(&mount_point) {
+            Some(readonly) => readonly,
+            None => {
+                info!(
+                    device = %device.display(),
+                    mount_point = %mount_point.display(),
+                    "ntfs: mount vanished between mount-table reads; mounting fresh"
+                );
+                return mount_fresh(device, uuid);
+            }
+        };
+        match pre_existing_mount_action(Some(readonly), allow_remount) {
+            PreexistingMount::Use => return Ok(mount_point),
+            PreexistingMount::Remount => {
+                remount_readonly(&mount_point)?;
+                return Ok(mount_point);
+            }
             PreexistingMount::Refuse => {
                 return Err(format!(
                     "{WRITABLE_MOUNT_ERR} {} (pre-existing writable mount; \
@@ -112,12 +137,20 @@ pub fn mount_readonly(
                 ));
             }
         }
-        return Ok(mount_point);
     }
-    // B3: prefer the udisks2 D-Bus API. It returns the mount point directly,
-    // so no English output is parsed. A system service may be denied by
-    // udisks2/polkit; fall back to `udisksctl`, then to the private ntfs3
-    // mount.
+    mount_fresh(device, uuid)
+}
+
+/// Make a fresh mount of `device`, preferring the daemon's private read-only
+/// root. Shared by the no-pre-existing-mount path of [`mount_readonly`] and
+/// its vanished-mount recovery (issue #203c): in both cases nothing usable is
+/// on disk for this device, so the daemon creates the mount itself.
+///
+/// B3: prefer the udisks2 D-Bus API. It returns the mount point directly,
+/// so no English output is parsed. A system service may be denied by
+/// udisks2/polkit; fall back to `udisksctl`, then to the private ntfs3
+/// mount.
+fn mount_fresh(device: &Path, uuid: Option<&str>) -> Result<PathBuf, String> {
     match crate::udisks::mount(device, Some(MOUNT_OPTIONS)) {
         Ok(mount_point) => {
             info!(
@@ -287,18 +320,44 @@ fn readonly_from_options(options: &str) -> bool {
 }
 
 /// The mount point of `device` if it is already mounted, from `/proc/mounts`.
+///
+/// A device can be mounted in more than one place at once (the desktop's
+/// udisks2 mount under `/run/media` AND the daemon's private read-only mount
+/// under [`PRIVATE_MOUNT_ROOT`]). When both exist the private mount wins
+/// (issue #203a): the pre-existing-mount decision in [`mount_readonly`] used
+/// to hinge on whichever entry `/proc/mounts` happened to list first, so the
+/// same device could be reused at the desktop's writable mount (refused by
+/// the B12 writable check or remounted) even though the daemon's own
+/// read-only mount was live the whole time.
 pub fn existing_mount_point(device: &Path) -> Option<PathBuf> {
     let mounts = mount_table().ok()?;
+    existing_mount_point_from(&mounts, device)
+}
+
+/// [`existing_mount_point`] over an explicit mount-table body (testable).
+fn existing_mount_point_from(mounts: &str, device: &Path) -> Option<PathBuf> {
     let dev = device.to_string_lossy();
+    let mut first: Option<PathBuf> = None;
+    let mut private: Option<PathBuf> = None;
     for line in mounts.lines() {
         let mut fields = line.split_whitespace();
-        let source = fields.next()?;
-        let target = fields.next()?;
-        if source == dev {
-            return Some(PathBuf::from(unescape_mount(target)));
+        let Some(source) = fields.next() else {
+            continue;
+        };
+        let Some(target) = fields.next() else {
+            continue;
+        };
+        if source != dev {
+            continue;
+        }
+        let target = PathBuf::from(unescape_mount(target));
+        if target.starts_with(PRIVATE_MOUNT_ROOT) {
+            private.get_or_insert(target);
+        } else {
+            first.get_or_insert(target);
         }
     }
-    None
+    private.or(first)
 }
 
 /// The daemon's mount table (`/proc/mounts`).
@@ -806,6 +865,167 @@ pub fn drop_mount_entries(index: &IndexManager, mount_point: &Path) -> bool {
         );
     }
     dropped
+}
+
+/// The lock file guarding the private-mount root (issue #201).
+///
+/// A dot-file name: mount points created under the root use device basenames
+/// or UUIDs, which never start with a dot, so the lock cannot collide with a
+/// mount point, and it is a plain file, never a live mount, so the stale-mount
+/// reconciliation and shutdown sweep (which act on `/proc/mounts` entries)
+/// never touch it.
+const MOUNT_ROOT_LOCK_NAME: &str = ".daemon-lock";
+
+/// Exclusive access to the private-mount root, held for the process lifetime.
+///
+/// The per-socket singleton (`acquire_singleton` in main.rs) does not exclude
+/// a second instance started with a custom `--socket`: both instances share
+/// the fixed [`PRIVATE_MOUNT_ROOT`] and its ownership state (`mounts.state`),
+/// and the newcomer's startup reconciliation ([`reconcile_stale_mounts`]) or
+/// shutdown sweep ([`unmount_all_private`]) would lazy-unmount the RUNNING
+/// instance's live read-only NTFS mounts. A second flock on a lock file
+/// inside the root excludes every instance that can touch the root, whatever
+/// its socket path.
+///
+/// The file is created and held with the same rigor as the daemon singleton:
+/// a fresh inode via `create_new` (never write through an inode this call did
+/// not create), `O_NOFOLLOW` on the already-exists path, and a regular-file +
+/// ownership check before use.
+///
+/// Returns the held lock file. `Ok(None)` means this uid cannot operate the
+/// root at all (the usual case: a developer instance whose user has no write
+/// access to the 0750 `omavrything:omavrything` root created by tmpfiles): it
+/// cannot mount there (the same permission error fails at mount time) and
+/// cannot unmount the mounts that are there (it is not the mounting uid), so
+/// there is nothing to exclude it from; it runs without private NTFS mounts,
+/// exactly as before. An `Err` is fatal in the caller: the root is in use by
+/// another instance, or the lock path is not usable.
+pub(crate) fn acquire_mount_root_lock() -> Result<Option<File>, io::Error> {
+    acquire_mount_root_lock_at(Path::new(PRIVATE_MOUNT_ROOT))
+}
+
+/// [`acquire_mount_root_lock`] over an explicit root (testable).
+fn acquire_mount_root_lock_at(root: &Path) -> Result<Option<File>, io::Error> {
+    let lock_path = root.join(MOUNT_ROOT_LOCK_NAME);
+    // This uid cannot operate the root at all: every private-mount operation
+    // would fail with the same permission error, so continue without NTFS
+    // private mounts instead of failing startup.
+    let run_without = |err: &io::Error| -> Result<Option<File>, io::Error> {
+        warn!(
+            root = %root.display(),
+            error = %err,
+            "ntfs: private-mount root is not accessible to this user; running without private NTFS mounts"
+        );
+        Ok(None)
+    };
+    if let Err(err) = std::fs::create_dir_all(root) {
+        if err.kind() == io::ErrorKind::PermissionDenied {
+            return run_without(&err);
+        }
+        return Err(io::Error::other(format!(
+            "cannot create the private-mount root {}: {err}",
+            root.display()
+        )));
+    }
+    let file = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&lock_path)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            // The lock path is predictable, so never write through an inode
+            // this call did not create, and only use a regular file of this
+            // uid's or root's (mirrors `acquire_singleton`).
+            let meta = match std::fs::symlink_metadata(&lock_path) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                    return run_without(&err);
+                }
+                Err(err) => return Err(err),
+            };
+            if !meta.is_file() {
+                return Err(io::Error::other(format!(
+                    "{} is not a regular file; refusing to use it as the private-mount-root lock",
+                    lock_path.display()
+                )));
+            }
+            let euid = omavrything_core::sys::current_uid();
+            if meta.uid() != euid && meta.uid() != 0 {
+                return Err(io::Error::other(format!(
+                    "{} is owned by another user; refusing to use it as the private-mount-root lock",
+                    lock_path.display()
+                )));
+            }
+            // O_NOFOLLOW closes the check-then-open race with a planted symlink.
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&lock_path)
+            {
+                Ok(file) => file,
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                    // A lock file this uid may not open: an earlier root
+                    // instance left a root-owned lock behind. A uid that
+                    // cannot write the root is harmless and continues; a uid
+                    // that CAN write the root must not run unsupervised.
+                    if !path_is_writable(root) {
+                        return run_without(&err);
+                    }
+                    return Err(io::Error::other(format!(
+                        "{} exists but cannot be opened by this uid; if no omavrythingd \
+                         is running, remove the stale lock file",
+                        lock_path.display()
+                    )));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            // Cannot create the lock file: usually a uid with no write access
+            // to the root. If the root were writable this would be an odd
+            // state (a read-only /run?); fail closed rather than run
+            // unsupervised.
+            if !path_is_writable(root) {
+                return run_without(&err);
+            }
+            return Err(io::Error::other(format!(
+                "cannot create the private-mount-root lock {}: {err}",
+                lock_path.display()
+            )));
+        }
+        Err(err) => return Err(err),
+    };
+    // SAFETY: `file` is a valid open fd; `flock` has no other preconditions.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::WouldBlock {
+            return Err(io::Error::other(format!(
+                "{} is already held: another omavrythingd instance is using the \
+                 private-mount root {}",
+                lock_path.display(),
+                root.display()
+            )));
+        }
+        return Err(err);
+    }
+    Ok(Some(file))
+}
+
+/// Whether this (effective) uid has write access to `path`. Root always does.
+fn path_is_writable(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    if omavrything_core::sys::current_uid() == 0 {
+        return true;
+    }
+    match std::ffi::CString::new(path.as_os_str().as_bytes()) {
+        Ok(c) => (unsafe { libc::access(c.as_ptr(), libc::W_OK | libc::X_OK) }) == 0,
+        Err(_) => false,
+    }
 }
 
 /// Reconcile the private-mount root on startup: unmount stale daemon-created
@@ -1710,6 +1930,78 @@ mod tests {
     }
 
     #[test]
+    fn mount_root_lock_is_exclusive() {
+        // Issue #201: a second instance touching the private-mount root —
+        // whatever its --socket — must be refused while the first holds it,
+        // and the lock must be free again after the first exits.
+        let dir =
+            std::env::temp_dir().join(format!("omavrything-ntfs-rootlock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = acquire_mount_root_lock_at(&dir)
+            .expect("the first lock must be taken")
+            .expect("an accessible root yields the lock file");
+        let err = acquire_mount_root_lock_at(&dir).unwrap_err();
+        assert!(err.to_string().contains("already held"), "{err}");
+        drop(first);
+        assert!(
+            acquire_mount_root_lock_at(&dir).is_ok(),
+            "the lock must be free again after the holder exits"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mount_root_lock_refuses_a_tampered_lock_path() {
+        // Same rigor as the daemon singleton: the predictable lock path is
+        // never used through an inode this call did not create.
+        let dir = std::env::temp_dir().join(format!(
+            "omavrything-ntfs-rootlock-tamper-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A directory squatting at the lock path.
+        std::fs::create_dir_all(dir.join(".daemon-lock")).unwrap();
+        let err = acquire_mount_root_lock_at(&dir).unwrap_err();
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+        // A symlink planted at the lock path.
+        let dir2 = std::env::temp_dir().join(format!(
+            "omavrything-ntfs-rootlock-symlink-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir2);
+        std::fs::create_dir_all(&dir2).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", dir2.join(".daemon-lock")).unwrap();
+        let err = acquire_mount_root_lock_at(&dir2).unwrap_err();
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn mount_root_lock_degrades_on_an_unwritable_root() {
+        // A uid that cannot write the private-mount root cannot mount there
+        // or unmount the service's mounts, so it runs without private NTFS
+        // mounts instead of failing startup. Root bypasses the permission
+        // checks, so the degraded path only exists for non-root.
+        use std::os::unix::fs::PermissionsExt as _;
+        if omavrything_core::sys::current_uid() == 0 {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "omavrything-ntfs-rootlock-acc-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let got = acquire_mount_root_lock_at(&dir).expect("degraded, not fatal");
+        assert!(got.is_none(), "an unwritable root must yield no lock file");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn policy_save_is_atomic_and_crash_safe() {
         // B7: the policy is written to a temp file and renamed, so a crash
         // mid-write leaves the previous policy intact.
@@ -1818,6 +2110,64 @@ mod tests {
                 PathBuf::from("/run/omavrything/ntfs/sda1"),
                 PathBuf::from("/run/omavrything/ntfs/AAAA-BBBB"),
             ]
+        );
+    }
+
+    #[test]
+    fn existing_mount_point_prefers_the_private_mount_regardless_of_order() {
+        // Issue #203a: when a device is mounted twice (desktop mount under
+        // /run/media AND the daemon's private read-only mount), the private
+        // mount must win no matter which entry /proc/mounts lists first. The
+        // old first-match loop returned the desktop mount when it came first,
+        // so B12 decided against a mount the daemon owned all along.
+        let desktop_first = "\
+/dev/sda1 /run/media/sam/Data ntfs3 rw,relatime 0 0
+/dev/sda1 /run/omavrything/ntfs/AAAA-BBBB ntfs3 ro,nosuid,nodev,noexec 0 0
+";
+        let private_first = "\
+/dev/sda1 /run/omavrything/ntfs/AAAA-BBBB ntfs3 ro,nosuid,nodev,noexec 0 0
+/dev/sda1 /run/media/sam/Data ntfs3 rw,relatime 0 0
+";
+        let device = Path::new("/dev/sda1");
+        let expected = Some(PathBuf::from("/run/omavrything/ntfs/AAAA-BBBB"));
+        assert_eq!(existing_mount_point_from(desktop_first, device), expected);
+        assert_eq!(existing_mount_point_from(private_first, device), expected);
+        // A second private entry does not displace the first one.
+        let two_private = "\
+/dev/sda1 /run/omavrything/ntfs/one ntfs3 ro 0 0
+/dev/sda1 /run/omavrything/ntfs/two ntfs3 ro 0 0
+";
+        assert_eq!(
+            existing_mount_point_from(two_private, device),
+            Some(PathBuf::from("/run/omavrything/ntfs/one"))
+        );
+    }
+
+    #[test]
+    fn existing_mount_point_falls_back_to_the_only_mount() {
+        // No private mount: the desktop's mount is still the mount point —
+        // the pre-existing-mount decision (B12) runs on it as before.
+        let text = "\
+/dev/sdb1 /run/media/sam/Other ntfs3 rw,relatime 0 0
+";
+        assert_eq!(
+            existing_mount_point_from(text, Path::new("/dev/sdb1")),
+            Some(PathBuf::from("/run/media/sam/Other"))
+        );
+        // Unmounted and foreign devices resolve to nothing.
+        assert_eq!(
+            existing_mount_point_from(text, Path::new("/dev/sda1")),
+            None
+        );
+        assert_eq!(existing_mount_point_from("", Path::new("/dev/sdb1")), None);
+        // Octal-escaped spaces in the target are unescaped like everywhere
+        // else the mount table is parsed.
+        let escaped = "\
+/dev/sdc1 /run/media/sam/My\\040Volume ntfs3 rw 0 0
+";
+        assert_eq!(
+            existing_mount_point_from(escaped, Path::new("/dev/sdc1")),
+            Some(PathBuf::from("/run/media/sam/My Volume"))
         );
     }
 

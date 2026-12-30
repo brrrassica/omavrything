@@ -237,7 +237,9 @@ handling), not a `TextInput`: on Qt 6.12 a native editable `TextInput` connects
 to `QClipboard::dataChanged` and synchronously reads the foreign text over the
 Wayland transfer with no aggregate byte limit and no total deadline, so a
 streaming clipboard owner could stall or exhaust the shared shell with no paste
-action and no field focus. A custom input has no clipboard connection at all.
+action and no field focus. A custom input has no AMBIENT clipboard connection
+(amended 2026-12-30: v0.3.0 added an explicit, bounded Ctrl+V paste — `timeout 1`,
+8 KiB cap, plain text only — so the no-ambient-property still holds).
 
 **Alternatives considered:** A wider top-anchored window; a narrow dropdown.
 
@@ -419,7 +421,17 @@ not reliably supported by the kernel driver).
 
 ## ADR-019 — The plugin self-provisions the system daemon via polkit
 
-**Decision:** The `omarchy-shell` plugin **self-provisions** the system daemon.
+> **Amended 2026-12-30:** the "self-provisions on first start" behavior was
+> REMOVED: the plugin never raises the polkit prompt on its own — not on
+> shell startup, not on any timer (`Service.qml`'s header comment records the
+> rule; the 2026-12-04 marketplace finding is the reason). The mechanism below
+> (bootstrap.sh, pinned digests, `pkexec install.sh --from-plugin`) is
+> unchanged, but it runs only on an explicit user action: the search overlay's
+> settings panel (the **System daemon** row, "Not installed — click to set
+> up") or the `setup` IPC target.
+> ADR-019's bootstrap-on-first-start description is historical.
+
+**Decision (historical):** The `omarchy-shell` plugin **self-provisions** the system daemon.
 On first start, `Service.qml` runs `scripts/bootstrap.sh`, which ensures the
 daemon binary is available and escalates with **`pkexec`** (polkit) to run
 `scripts/install.sh --from-plugin` as root. The user authenticates once in the
@@ -467,3 +479,44 @@ A dismissal writes a marker so the prompt does not recur on every shell restart;
 the distribution and still needs a privileged step); a committed prebuilt binary
 (rejected: arch-specific and stale); an unprivileged user-mode daemon (the
 fallback if the marketplace rejects the escalation).
+
+---
+
+## ADR-020 — The plugin escalation runs a root-owned, digest-anchored launcher
+
+**Decision:** The plugin bootstrap (`scripts/bootstrap.sh`) escalates through
+`/usr/lib/omavrything/privileged-install` — a root-owned launcher installed by
+a *previous* root moment (the AUR package, or a manual
+`sudo scripts/install.sh`) — whenever it exists. The launcher digest-checks
+the plugin tree's `scripts/install.sh` against a root-owned pin
+(`/usr/lib/omavrything/installer-digests.txt`, mirrored from the reviewed
+source's `scripts/installer-digests.txt`, one `install.sh-<version>` line per
+release, append-only), copies the inputs the installer reads into a root-owned
+staging directory, and runs the staged copy. The plugin flow itself never
+writes anything under `/usr/lib/omavrything`, and `install.sh --from-plugin`
+never installs the launcher or re-records the trust anchors — a plugin-driven
+install must not be able to plant the trust chain it is verified against.
+Missing anchor for the plugin's version exits 124 with re-anchor guidance (the
+system package predates the plugin); a digest mismatch exits 125.
+
+**Rationale:** `pkexec` resolves the program path after the polkit dialog is
+accepted. Executing the plugin tree's `install.sh` directly left a
+swap-after-authorization window: a user-level process could replace the
+installer in that window, and every snapshot/verification the installer
+performs lives inside the very file being swapped (issue #196, residual of the
+2026-12-04 marketplace findings class). Anchoring the *executed* file to the
+reviewed source closes it: the checked bytes are the executed bytes, and the
+anchor can only change through a reviewed commit or a root-owned package
+update. The first install on a system without any previous root moment keeps
+the direct-pkexec fallback — a deliberate, documented residual, bounded by the
+rule that pkexec is only ever raised by an explicit user action (ADR-019's
+amendment), because no root-owned trust data can exist before the first root
+moment by construction.
+
+**Consequences:** A plugin upgrade now requires the running system's anchored
+digest to cover the plugin's installer version; the bootstrap says so (exit
+124) and points at the re-anchor paths (update the system package, or run the
+manual installer once from the updated tree) instead of silently widening the
+window. `scripts/verify-release-metadata.sh` fails the release gate when the
+version being released does not anchor the current `scripts/install.sh`, so
+the re-anchor case cannot appear silently in a shipped release.

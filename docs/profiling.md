@@ -92,8 +92,8 @@ that is undesirable.
 
 The daemon's memory is bounded by the systemd unit, not by an in-process cap:
 
-- `MemoryHigh=3G` — the kernel starts reclaiming and throttling above this.
-- `MemoryMax=4G` — a hard cap; exceeding it triggers the OOM killer for the
+- `MemoryHigh=4G` — the kernel starts reclaiming and throttling above this.
+- `MemoryMax=5G` — a hard cap; exceeding it triggers the OOM killer for the
   cgroup.
 
 Both values are set from measurement rather than headroom guesswork:

@@ -108,6 +108,14 @@ pub const MAX_RESULT_WINDOW: usize = 10_000;
 /// rejected before it is parsed, so a client cannot force unbounded buffering.
 pub const MAX_LINE_BYTES: usize = 64 * 1024;
 
+/// The maximum length of a single response line, in bytes. Responses are NOT
+/// bounded by the daemon (a 200-result page of long paths is legitimate), so
+/// this bound lives on the client: it preserves the OOM-hardening intent of
+/// the request cap against a hostile or wedged peer without rejecting real
+/// answers. One order of magnitude above the largest legitimate page
+/// (`MAX_LIMIT` results × `MAX_LINE_BYTES`-scale paths).
+pub const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
 /// Parse one request line (without the trailing newline).
 ///
 /// This is the single entry point the daemon uses for untrusted socket input, so
