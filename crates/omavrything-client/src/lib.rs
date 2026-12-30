@@ -8,4 +8,4 @@ pub mod dbus;
 pub mod socket;
 
 pub use dbus::DbusClient;
-pub use socket::{SocketClient, default_socket_path};
+pub use socket::SocketClient;

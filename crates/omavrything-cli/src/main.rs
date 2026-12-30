@@ -37,10 +37,13 @@ fn main() {
             let json = rest.iter().any(|a| a == "--json");
             std::process::exit(status(json));
         }
-        "rescan" => {
-            let root = parse_root(&rest);
-            std::process::exit(rescan(root.as_deref()));
-        }
+        "rescan" => match parse_rescan_args(&rest) {
+            Ok(root) => std::process::exit(rescan(root.as_deref())),
+            Err(usage) => {
+                eprint_line(&usage);
+                std::process::exit(2);
+            }
+        },
         "volumes" => {
             let json = rest.iter().any(|a| a == "--json");
             std::process::exit(volumes(json));
@@ -102,18 +105,41 @@ fn main() {
     }
 }
 
-/// Parse `--root <path>` or `--root=<path>` from the argument list.
-fn parse_root(args: &[String]) -> Option<String> {
+/// Parse the rescan argument list: `--root <path>` or `--root=<path>`, and
+/// nothing else.
+///
+/// Anything else is a usage error (exit 2), not a silent full rescan:
+/// `omavry rescan --root` (missing value) and `omavry rescan /data` (a
+/// positional this subcommand never accepted) used to fall through to
+/// "rescan everything" — the heaviest mutating operation the daemon has,
+/// superseding any running scan — with exit 0 and no complaint. A typo must
+/// not launch it.
+fn parse_rescan_args(args: &[String]) -> Result<Option<String>, String> {
+    let mut root: Option<String> = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
-        if arg == "--root" {
-            return it.next().cloned();
+        let value = if arg == "--root" {
+            match it.next() {
+                Some(value) => Some(value.clone()),
+                None => {
+                    return Err(
+                        "usage: omavry rescan [--root <path>] (--root needs a path)".to_string()
+                    );
+                }
+            }
+        } else if let Some(value) = arg.strip_prefix("--root=") {
+            Some(value.to_string())
+        } else {
+            return Err(format!(
+                "usage: omavry rescan [--root <path>] (unexpected argument: {arg})"
+            ));
+        };
+        if value.is_some() && root.is_some() {
+            return Err("usage: omavry rescan [--root <path>] (--root given twice)".to_string());
         }
-        if let Some(value) = arg.strip_prefix("--root=") {
-            return Some(value.to_string());
-        }
+        root = value.or(root);
     }
-    None
+    Ok(root)
 }
 
 /// Write one line to stdout, exiting quietly with 0 on a broken pipe.
@@ -194,7 +220,17 @@ fn search(query: &str, json: bool) -> i32 {
     };
 
     if let Some(err) = &response.error {
-        eprint_line(&format!("error: {err}"));
+        if json {
+            // Print the full response — the `error` field included — so a
+            // --json consumer can read the structured body; the exit code
+            // still says failure. Human mode keeps the prose.
+            match serde_json::to_string(&response) {
+                Ok(text) => print_line(&text),
+                Err(_) => eprint_line(&format!("error: {err}")),
+            }
+        } else {
+            eprint_line(&format!("error: {err}"));
+        }
         return 1;
     }
 
@@ -298,6 +334,19 @@ fn rescan(root: Option<&str>) -> i32 {
                     match root {
                         Some(root) => print_line(&format!("{added} entries added under {root}")),
                         None => print_line(&format!("{added} entries added")),
+                    }
+                    // Traversal failures are recorded in the status, not in
+                    // the rescan return value: "N entries added" with silent
+                    // read errors would read as a clean success. Point at the
+                    // recorded count when it is non-zero.
+                    if let Ok(status) = client.status().await {
+                        let errors = status
+                            .get("scan_errors")
+                            .and_then(|v| v.parse::<u64>().ok())
+                            .unwrap_or(0);
+                        if errors > 0 {
+                            print_summary(&format!("{errors} scan error(s); see omavry status"));
+                        }
                     }
                     0
                 }
@@ -533,5 +582,58 @@ mod tests {
         assert_eq!(format_mib(248_303_253), "236.80");
         assert_eq!(format_mib(0), "0.00");
         assert_eq!(format_mib(1024 * 1024), "1.00");
+    }
+}
+
+#[cfg(test)]
+mod rescan_args_tests {
+    use super::parse_rescan_args;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|a| a.to_string()).collect()
+    }
+
+    #[test]
+    fn no_args_means_all_roots() {
+        assert_eq!(parse_rescan_args(&s(&[])), Ok(None));
+    }
+
+    #[test]
+    fn root_form_both_spellings() {
+        assert_eq!(
+            parse_rescan_args(&s(&["--root", "/data"])),
+            Ok(Some("/data".to_string()))
+        );
+        assert_eq!(
+            parse_rescan_args(&s(&["--root=/data"])),
+            Ok(Some("/data".to_string()))
+        );
+    }
+
+    #[test]
+    fn missing_root_value_is_a_usage_error_not_a_full_rescan() {
+        // `omavry rescan --root` used to silently rescan EVERYTHING (the
+        // daemon's empty root = all roots) with exit 0.
+        let err = parse_rescan_args(&s(&["--root"])).unwrap_err();
+        assert!(err.contains("--root needs a path"), "{err}");
+    }
+
+    #[test]
+    fn a_positional_argument_is_a_usage_error_not_a_full_rescan() {
+        // `omavry rescan /data` (missing --root) used to silently rescan
+        // everything too.
+        let err = parse_rescan_args(&s(&["/data"])).unwrap_err();
+        assert!(err.contains("unexpected argument"), "{err}");
+    }
+
+    #[test]
+    fn an_unknown_flag_is_a_usage_error() {
+        // `omavry rescan --jso` used to be silently ignored (full rescan).
+        assert!(parse_rescan_args(&s(&["--jso"])).is_err());
+    }
+
+    #[test]
+    fn root_twice_is_a_usage_error() {
+        assert!(parse_rescan_args(&s(&["--root=/a", "--root", "/b"])).is_err());
     }
 }
