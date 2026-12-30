@@ -226,6 +226,7 @@ Item {
   }
 
   function close() {
+    root.closeSeq += 1
     root.pendingOpen = false
     root.pendingQuerySeqs = []
     root.opened = false
@@ -250,6 +251,7 @@ Item {
   }
 
   function dismiss() {
+    root.closeSeq += 1
     root.pendingOpen = false
     root.pendingQuerySeqs = []
     root.opened = false
@@ -328,6 +330,10 @@ Item {
   // text only — so a streaming or hostile clipboard owner can stall at most
   // one killed one-second process, never the shell.
   property bool pasteBusy: false
+  // Bumped by close()/dismiss(): a Qt.callLater callback scheduled before a
+  // dismissal must not resurrect the overlay one frame later (the reconnect
+  // bounce captures this and bails on a mismatch).
+  property int closeSeq: 0
 
   function pasteFromClipboard() {
     if (root.pasteBusy) return
@@ -841,9 +847,14 @@ Item {
           // restart flow and the crash-revive path were structurally dead).
           // Bounce the binding (one hidden frame) to reconnect and refresh.
           if (root.opened && !sock.connected) {
+            const seq = root.closeSeq
             root.opened = false
             Qt.callLater(function() {
+              // The user may have closed/dismissed the overlay inside the
+              // one-frame window; a dismissal wins over the bounce.
+              if (root.closeSeq !== seq) return
               root.opened = true
+              root.focusInput()
               root.rebuild()
             })
           }
@@ -903,13 +914,16 @@ Item {
       if (!sock.connected) {
         root.pendingQuerySeqs = []
         // Crash recovery with no user action: systemd revives the unit
-        // (Restart=on-failure, 5 s backoff). Re-arm a bounded probe chain so
-        // the overlay follows the daemon back up; the chain self-terminates
-        // when the budget is spent and is only re-armed here from a CLEAN
-        // budget (probeRecoveryLeft === 0), so a daemon that never comes
-        // back cannot spin it forever.
+        // (Restart=on-failure, RestartSec=5s). The chain must OUTLAST that
+        // window: 8 × 700 ms ≈ 5.6 s ended right around the revive, so a
+        // daemon that came back at +5 s was never seen and the overlay stayed
+        // dead until re-summoned. 30 × 700 ms ≈ 21 s covers the backoff, the
+        // bind, and slack. The chain self-terminates when the budget is
+        // spent and is only re-armed here from a CLEAN budget
+        // (probeRecoveryLeft === 0), so a daemon that never comes back
+        // cannot spin it forever.
         if (root.opened && root.probeRecoveryLeft === 0) {
-          root.probeRecoveryLeft = 8
+          root.probeRecoveryLeft = 30
           probeRetry.restart()
         }
       }
