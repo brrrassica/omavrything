@@ -9,7 +9,12 @@ use omavrything_client::{DbusClient, SocketClient};
 use omavrything_core::VERSION;
 
 fn main() {
-    let mut args = std::env::args().skip(1);
+    // `args_os` + lossy: `std::env::args()` panics (exit 101) on non-UTF-8
+    // argv — `omavry search $'\xff\xfe'` died instead of answering. A query
+    // is text; lossy conversion turns unencodable bytes into U+FFFD.
+    let mut args = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned());
     let command = args.next().unwrap_or_else(|| "help".to_string());
     let rest: Vec<String> = args.collect();
 
@@ -23,7 +28,7 @@ fn main() {
                 .collect::<Vec<_>>()
                 .join(" ");
             if query.trim().is_empty() {
-                eprintln!("usage: omavry search [--json] <query>");
+                eprint_line("usage: omavry search [--json] <query>");
                 std::process::exit(2);
             }
             std::process::exit(search(&query, json));
@@ -43,21 +48,21 @@ fn main() {
         "mount" => match rest.iter().find(|a| !a.starts_with("--")) {
             Some(uuid) => std::process::exit(mount(uuid)),
             None => {
-                eprintln!("usage: omavry mount <uuid>");
+                eprint_line("usage: omavry mount <uuid>");
                 std::process::exit(2);
             }
         },
         "mount-volume" => match rest.iter().find(|a| !a.starts_with("--")) {
             Some(device) => std::process::exit(mount_volume(device)),
             None => {
-                eprintln!("usage: omavry mount-volume <device>");
+                eprint_line("usage: omavry mount-volume <device>");
                 std::process::exit(2);
             }
         },
         "unmount-volume" => match rest.iter().find(|a| !a.starts_with("--")) {
             Some(device) => std::process::exit(unmount_volume(device)),
             None => {
-                eprintln!("usage: omavry unmount-volume <device>");
+                eprint_line("usage: omavry unmount-volume <device>");
                 std::process::exit(2);
             }
         },
@@ -72,13 +77,13 @@ fn main() {
                 "set" => match (it.next(), it.next()) {
                     (Some(key), Some(value)) => std::process::exit(config_set(key, value)),
                     _ => {
-                        eprintln!("usage: omavry config set <key> <value>");
+                        eprint_line("usage: omavry config set <key> <value>");
                         std::process::exit(2);
                     }
                 },
                 _ => {
-                    eprintln!(
-                        "usage: omavry config get [--json] | omavry config set <key> <value>"
+                    eprint_line(
+                        "usage: omavry config get [--json] | omavry config set <key> <value>",
                     );
                     std::process::exit(2);
                 }
@@ -90,7 +95,7 @@ fn main() {
             std::process::exit(0);
         }
         other => {
-            eprintln!("unknown command: {other}");
+            eprint_line(&format!("unknown command: {other}"));
             print_help();
             std::process::exit(2);
         }
@@ -124,6 +129,24 @@ fn print_line(line: &str) {
     }
 }
 
+/// Write one line to stderr, exiting quietly with 0 on a broken pipe.
+///
+/// The stdout incident (`print_line`/`print_summary`, this file) was fixed for
+/// success output only — every *error and usage* path still used raw
+/// `eprintln!`. The smoke test pipes stdout AND stderr (`2>&1 | head -1`), and
+/// the `head` exit races any stderr write: an unguarded `eprintln!` panics
+/// ("failed printing to stderr", exit 101), swallowing the real diagnostic and
+/// — under the smoke script's `set -e` — killing the run. The intended exit
+/// code is applied by the CALLER after this returns; only the write itself is
+/// guarded (EPIPE exits 0 first, exactly like `print_summary`).
+fn eprint_line(line: &str) {
+    use std::io::Write;
+    let mut err = std::io::stderr().lock();
+    if writeln!(err, "{line}").is_err() {
+        std::process::exit(0);
+    }
+}
+
 /// Write the summary line to stderr, exiting quietly with 0 on a broken pipe.
 ///
 /// The smoke test pipes stdout *and* stderr (`2>&1 | head -1`), so this line
@@ -145,8 +168,8 @@ fn search(query: &str, json: bool) -> i32 {
     let mut client = match SocketClient::connect_default() {
         Ok(client) => client,
         Err(err) => {
-            eprintln!("cannot connect to the daemon: {err}");
-            eprintln!("is omavrythingd running?");
+            eprint_line(&format!("cannot connect to the daemon: {err}"));
+            eprint_line("is omavrythingd running?");
             return 1;
         }
     };
@@ -160,7 +183,7 @@ fn search(query: &str, json: bool) -> i32 {
         let response = match client.search(query, 50, 0) {
             Ok(response) => response,
             Err(err) => {
-                eprintln!("search failed: {err}");
+                eprint_line(&format!("search failed: {err}"));
                 return 1;
             }
         };
@@ -171,7 +194,7 @@ fn search(query: &str, json: bool) -> i32 {
     };
 
     if let Some(err) = &response.error {
-        eprintln!("error: {err}");
+        eprint_line(&format!("error: {err}"));
         return 1;
     }
 
@@ -181,7 +204,7 @@ fn search(query: &str, json: bool) -> i32 {
     // instead — HUMAN output only: JSON consumers read `state: "loading"`
     // from the body themselves, and refusing to print it would break them.
     if !json && response.is_loading() {
-        eprintln!("index is reloading (evicted); try again shortly");
+        eprint_line("index is reloading (evicted); try again shortly");
         return 1;
     }
 
@@ -189,7 +212,7 @@ fn search(query: &str, json: bool) -> i32 {
         match serde_json::to_string(&response) {
             Ok(text) => print_line(&text),
             Err(err) => {
-                eprintln!("search failed: {err}");
+                eprint_line(&format!("search failed: {err}"));
                 return 1;
             }
         }
@@ -213,7 +236,7 @@ fn status(json: bool) -> i32 {
             let client = match DbusClient::connect().await {
                 Ok(client) => client,
                 Err(err) => {
-                    eprintln!("cannot connect to the D-Bus interface: {err}");
+                    eprint_line(&format!("cannot connect to the D-Bus interface: {err}"));
                     return 1;
                 }
             };
@@ -223,7 +246,7 @@ fn status(json: bool) -> i32 {
                         match serde_json::to_string(&status) {
                             Ok(text) => print_line(&text),
                             Err(err) => {
-                                eprintln!("status failed: {err}");
+                                eprint_line(&format!("status failed: {err}"));
                                 return 1;
                             }
                         }
@@ -252,7 +275,7 @@ fn status(json: bool) -> i32 {
                     0
                 }
                 Err(err) => {
-                    eprintln!("status failed: {err}");
+                    eprint_line(&format!("status failed: {err}"));
                     1
                 }
             }
@@ -266,7 +289,7 @@ fn rescan(root: Option<&str>) -> i32 {
             let client = match DbusClient::connect().await {
                 Ok(client) => client,
                 Err(err) => {
-                    eprintln!("cannot connect to the D-Bus interface: {err}");
+                    eprint_line(&format!("cannot connect to the D-Bus interface: {err}"));
                     return 1;
                 }
             };
@@ -279,7 +302,7 @@ fn rescan(root: Option<&str>) -> i32 {
                     0
                 }
                 Err(err) => {
-                    eprintln!("rescan failed: {err}");
+                    eprint_line(&format!("rescan failed: {err}"));
                     1
                 }
             }
@@ -293,7 +316,7 @@ fn volumes(json: bool) -> i32 {
             let client = match DbusClient::connect().await {
                 Ok(client) => client,
                 Err(err) => {
-                    eprintln!("cannot connect to the D-Bus interface: {err}");
+                    eprint_line(&format!("cannot connect to the D-Bus interface: {err}"));
                     return 1;
                 }
             };
@@ -303,7 +326,7 @@ fn volumes(json: bool) -> i32 {
                         match serde_json::to_string(&volumes) {
                             Ok(text) => print_line(&text),
                             Err(err) => {
-                                eprintln!("volumes failed: {err}");
+                                eprint_line(&format!("volumes failed: {err}"));
                                 return 1;
                             }
                         }
@@ -320,7 +343,7 @@ fn volumes(json: bool) -> i32 {
                     0
                 }
                 Err(err) => {
-                    eprintln!("volumes failed: {err}");
+                    eprint_line(&format!("volumes failed: {err}"));
                     1
                 }
             }
@@ -334,7 +357,7 @@ fn mount_volume(device: &str) -> i32 {
             let client = match DbusClient::connect().await {
                 Ok(client) => client,
                 Err(err) => {
-                    eprintln!("cannot connect to the D-Bus interface: {err}");
+                    eprint_line(&format!("cannot connect to the D-Bus interface: {err}"));
                     return 1;
                 }
             };
@@ -344,7 +367,7 @@ fn mount_volume(device: &str) -> i32 {
                     0
                 }
                 Err(err) => {
-                    eprintln!("mount failed: {err}");
+                    eprint_line(&format!("mount failed: {err}"));
                     1
                 }
             }
@@ -358,14 +381,14 @@ fn unmount_volume(device: &str) -> i32 {
             let client = match DbusClient::connect().await {
                 Ok(client) => client,
                 Err(err) => {
-                    eprintln!("cannot connect to the D-Bus interface: {err}");
+                    eprint_line(&format!("cannot connect to the D-Bus interface: {err}"));
                     return 1;
                 }
             };
             match client.unmount_volume(device).await {
                 Ok(()) => 0,
                 Err(err) => {
-                    eprintln!("unmount failed: {err}");
+                    eprint_line(&format!("unmount failed: {err}"));
                     1
                 }
             }
@@ -379,7 +402,7 @@ fn mount(uuid: &str) -> i32 {
             let client = match DbusClient::connect().await {
                 Ok(client) => client,
                 Err(err) => {
-                    eprintln!("cannot connect to the D-Bus interface: {err}");
+                    eprint_line(&format!("cannot connect to the D-Bus interface: {err}"));
                     return 1;
                 }
             };
@@ -389,7 +412,7 @@ fn mount(uuid: &str) -> i32 {
                     0
                 }
                 Err(err) => {
-                    eprintln!("mount failed: {err}");
+                    eprint_line(&format!("mount failed: {err}"));
                     1
                 }
             }
@@ -403,7 +426,7 @@ fn config_get(json: bool) -> i32 {
             let client = match DbusClient::connect().await {
                 Ok(client) => client,
                 Err(err) => {
-                    eprintln!("cannot connect to the D-Bus interface: {err}");
+                    eprint_line(&format!("cannot connect to the D-Bus interface: {err}"));
                     return 1;
                 }
             };
@@ -413,7 +436,7 @@ fn config_get(json: bool) -> i32 {
                         match serde_json::to_string(&map) {
                             Ok(text) => print_line(&text),
                             Err(err) => {
-                                eprintln!("config get failed: {err}");
+                                eprint_line(&format!("config get failed: {err}"));
                                 return 1;
                             }
                         }
@@ -427,7 +450,7 @@ fn config_get(json: bool) -> i32 {
                     0
                 }
                 Err(err) => {
-                    eprintln!("config get failed: {err}");
+                    eprint_line(&format!("config get failed: {err}"));
                     1
                 }
             }
@@ -441,14 +464,14 @@ fn config_set(key: &str, value: &str) -> i32 {
             let client = match DbusClient::connect().await {
                 Ok(client) => client,
                 Err(err) => {
-                    eprintln!("cannot connect to the D-Bus interface: {err}");
+                    eprint_line(&format!("cannot connect to the D-Bus interface: {err}"));
                     return 1;
                 }
             };
             match client.set_config(key, value).await {
                 Ok(()) => 0,
                 Err(err) => {
-                    eprintln!("config set failed: {err}");
+                    eprint_line(&format!("config set failed: {err}"));
                     1
                 }
             }
@@ -464,7 +487,7 @@ fn with_runtime<F: FnOnce(&tokio::runtime::Runtime) -> i32>(f: F) -> i32 {
     {
         Ok(runtime) => runtime,
         Err(err) => {
-            eprintln!("failed to start runtime: {err}");
+            eprint_line(&format!("failed to start runtime: {err}"));
             return 1;
         }
     };
