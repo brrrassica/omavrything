@@ -243,14 +243,42 @@ fi
 # under sudo this directory must not gain root-owned files — they would break
 # the user's next unprivileged restart and the shell's plugin updates (#125).
 if [[ "$(id -u)" == "0" && -n "${SUDO_USER:-}" && "$plugin_dest" == "$plugin_home"/* ]]; then
-  runuser -u "$SUDO_USER" -- mkdir -p "$plugin_dest/shell/omavrything"
-  runuser -u "$SUDO_USER" -- install -m644 manifest.json "$plugin_dest/manifest.json"
-  runuser -u "$SUDO_USER" -- install -m644 shell/omavrything/*.qml "$plugin_dest/shell/omavrything/"
+  as_user() { runuser -u "$SUDO_USER" -- "$@"; }
 else
-  mkdir -p "$plugin_dest/shell/omavrything"
-  install -m644 manifest.json "$plugin_dest/manifest.json"
-  install -m644 shell/omavrything/*.qml "$plugin_dest/shell/omavrything/"
+  as_user() { "$@"; }
 fi
+# Refresh manifest + QML with install.sh's atomic-swap semantics (issues
+# #130/#134): the per-file in-place install left a MIXED old/new QML tree
+# behind a failed copy. The plugin dir itself is NOT swapped — the marketplace
+# install clones the whole repo (scripts/, docs/) into it, and a dev restart
+# refreshes only manifest + QML.
+stage="$plugin_dest/.omavrything-stage-$$"
+old_qml="$plugin_dest/shell/omavrything.pre-restart-$$"
+old_man="$plugin_dest/manifest.json.pre-restart-$$"
+had_qml=0
+had_man=0
+as_user rm -rf "$stage" "$old_qml" "$old_man"
+as_user mkdir -p "$stage/shell" "$plugin_dest/shell"
+as_user install -m644 manifest.json "$stage/manifest.json"
+as_user install -m644 shell/omavrything/*.qml "$stage/shell/omavrything/"
+if [[ -e "$plugin_dest/shell/omavrything" ]]; then
+  as_user mv "$plugin_dest/shell/omavrything" "$old_qml"
+  had_qml=1
+fi
+if [[ -e "$plugin_dest/manifest.json" ]]; then
+  as_user mv "$plugin_dest/manifest.json" "$old_man"
+  had_man=1
+fi
+if ! as_user mv "$stage/shell/omavrything" "$plugin_dest/shell/omavrything" ||
+  ! as_user mv "$stage/manifest.json" "$plugin_dest/manifest.json"; then
+  # Roll EVERYTHING back: never leave a mixed or missing plugin tree.
+  as_user rm -rf "$plugin_dest/shell/omavrything" "$plugin_dest/manifest.json"
+  if [[ $had_qml -eq 1 ]]; then as_user mv "$old_qml" "$plugin_dest/shell/omavrything"; fi
+  if [[ $had_man -eq 1 ]]; then as_user mv "$old_man" "$plugin_dest/manifest.json"; fi
+  as_user rm -rf "$stage" "$old_qml" "$old_man"
+  die "plugin update failed; the previous manifest and QML tree are intact"
+fi
+as_user rm -rf "$stage" "$old_qml" "$old_man"
 if command -v omarchy >/dev/null 2>&1; then
   omarchy restart shell >/dev/null 2>&1 ||
     log "could not restart the shell; run 'omarchy restart shell'"

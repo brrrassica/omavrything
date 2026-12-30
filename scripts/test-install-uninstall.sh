@@ -23,15 +23,10 @@ bad() {
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-# A fake `omarchy` that records the subcommands it is asked to run.
-fake_bin="$tmp/bin"
-mkdir -p "$fake_bin"
-cat > "$fake_bin/omarchy" <<'EOF'
-#!/usr/bin/env bash
-printf '%s\n' "$*" >> "${OMARCHY_LOG:?}"
-exit 0
-EOF
-chmod +x "$fake_bin/omarchy"
+# (A fake `omarchy` stub used to be built here but nothing ever executed it —
+# install.sh is only exercised through its non-root rejection paths in this
+# test, which never reach the `omarchy` calls. The full install/uninstall flow
+# with a stubbed omarchy is what CI's install/uninstall smoke runs.)
 
 # A throwaway package layout (bin/ + manifest.json + shell/ + scripts/) so the
 # scripts see a release-archive shape without touching the real checkout.

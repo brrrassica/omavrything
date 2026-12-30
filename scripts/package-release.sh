@@ -130,9 +130,11 @@ base_checksums="$here/scripts/daemon-checksums.txt"
 # once (a plain union would duplicate them, and the duplication would leak
 # into the archive bytes).
 # Read the previous generated file into a temp first: writing $checksums and
-# reading it in the same pipeline would truncate before the read.
+# reading it in the same pipeline would truncate before the read. The temp's
+# cleanup is chained onto the archive-temps trap set later (a plain `trap`
+# here would be REPLACED by that one, leaking the file on every run).
 prev_tmp="$(mktemp "$dist/.daemon-checksums-prev.XXXXXX")"
-trap 'rm -f "$prev_tmp"' EXIT
+cleanup_prev_tmp() { rm -f "$prev_tmp"; }
 cp "$checksums" "$prev_tmp" 2>/dev/null || : > "$prev_tmp"
 current_re="^[0-9a-f]{64}[[:space:]]+omavrything-${version//./[.]}(-[^/]*)?(/bin/(omavrythingd|omavry)|\.zip)$"
 grep -v -E "$current_re" "$base_checksums" > "$checksums" || true
@@ -172,9 +174,21 @@ install -m755 scripts/bootstrap.sh "$stage/scripts/bootstrap.sh"
 install -m755 scripts/fetch-daemon.sh "$stage/scripts/fetch-daemon.sh"
 # The pinned digests install.sh verifies the binaries against. Staged so the
 # archive's own install.sh can verify a local install instead of failing closed.
-# (The archive digest cannot be inside the archive itself, so this copy carries
-# only the per-binary entries.)
-install -m644 "$checksums" "$stage/scripts/daemon-checksums.txt"
+# (The archive digest cannot be inside the archive itself.)
+#
+# FILTERED, not copied: the outer $checksums is built for checksums-add.sh and
+# legitimately carries the other arch's fresh entries — including its ZIP
+# digest — so one release pins every artifact. The embedded copy's only
+# consumer is this archive's install.sh, which matches entries of the form
+# `omavrything-<version>-<this arch>/bin/<bin>`. Staging the whole file leaked
+# the other arch's entries (its zip digest included) into the archive, making
+# the aarch64 archive's bytes depend on the host run having happened first in
+# the same dist/: a clean-tree rebuild could never match the pin. The published
+# v0.3.0 aarch64 zip ships the x86_64.zip line for exactly this reason.
+grep -E "^[0-9a-f]{64}[[:space:]]+${name}/bin/(omavrythingd|omavry)$" \
+  "$checksums" > "$stage/scripts/daemon-checksums.txt"
+[[ -s "$stage/scripts/daemon-checksums.txt" ]] ||
+  { echo "error: no per-binary pins generated for ${name}" >&2; exit 1; }
 install -m755 scripts/run-daemon.sh "$stage/scripts/run-daemon.sh"
 install -m755 scripts/restart-all.sh "$stage/scripts/restart-all.sh"
 install -m755 scripts/doctor.sh "$stage/scripts/doctor.sh"
@@ -256,6 +270,9 @@ sha_file="$dist/$name.zip.sha256"
 rm -f "$new_archive" "$repro" "$sha_tmp"
 cleanup_archive_temps() {
   rm -f "$new_archive" "$repro" "$sha_tmp" || true
+  # Chain the pin-temp cleanup: a later `trap` assignment REPLACES the EXIT
+  # trap, so the prev-run temp would otherwise leak on every run.
+  cleanup_prev_tmp || true
 }
 trap cleanup_archive_temps EXIT
 
@@ -283,7 +300,11 @@ digest="$(sha256sum "$new_archive" | awk '{print $1}')"
 printf '%s  %s\n' "$digest" "$name.zip" > "$sha_tmp"
 
 # Only now replace the published artifacts. Each `mv` is atomic on the same
-# filesystem, so a reader never sees a half-written zip or checksum file.
+# filesystem, so a reader never sees a half-written zip or checksum file; the
+# PAIR is not swapped atomically (a reader between the two `mv`s sees the new
+# zip with the old checksum) — acceptable by design: nothing trusts the
+# published .sha256 (fetch-daemon.sh verifies against the pin), and the next
+# reader sees the consistent pair.
 mv -f "$new_archive" "$archive"
 mv -f "$sha_tmp" "$sha_file"
 
