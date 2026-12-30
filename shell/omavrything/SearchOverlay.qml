@@ -262,6 +262,13 @@ Item {
     if (root.daemonSetupState === "running") return
     root.daemonSetupState = "running"
     root.daemonSetupError = ""
+    // Reset the FailedToStart guard per REQUEST, not per exit: Quickshell
+    // emits `exited` before `runningChanged`, so a reset inside onExited
+    // races the guard test in onRunningChanged (the restart proc's success
+    // path keeps its state at "running" — exactly what the guard keys on —
+    // and reported "Could not start systemctl" after every SUCCESSFUL
+    // restart until the reset moved here).
+    daemonSetupProc.startedOk = false
     daemonSetupProc.running = true
   }
 
@@ -277,6 +284,16 @@ Item {
     if (root.daemonRestartState === "running") return
     root.daemonRestartState = "running"
     root.daemonRestartError = ""
+    // FailedToStart guard: reset per REQUEST (see runDaemonSetup) — resetting
+    // in onExited made every SUCCESSFUL restart report "Could not start
+    // systemctl" (exited fires before runningChanged; the success path
+    // deliberately keeps the state at "running").
+    daemonRestartProc.startedOk = false
+    // Bound the WHOLE flow from request time: a pkexec that never returns
+    // (no polkit agent) otherwise leaves "Restarting…" with a busy cursor
+    // indefinitely — the watchdog used to arm only on process exit, which a
+    // hung pkexec never reaches.
+    daemonRestartWatchdog.restart()
     daemonRestartProc.running = true
   }
 
@@ -671,6 +688,12 @@ Item {
   // restart backoff) from "not installed": the setup row must not invite a
   // re-install during a mere restart.
   property bool daemonUnitPresent: false
+  // The system socket exists but this session cannot write to it (mode 0660
+  // omavrything:omavrything with no session ACL — the normal state after any
+  // daemon restart until the next login): connect(2) needs write permission,
+  // so search is dead for the session while the polkit-gated D-Bus controls
+  // still work. The setup row must say so instead of "starting…" forever.
+  property bool daemonSocketLocked: false
   // Bounded recovery retries for the socket probe: after a setup/restart the
   // unit is Type=simple, so `systemctl restart` (and therefore the process's
   // exit) can precede the daemon binding its socket — a single probe answers
@@ -697,6 +720,7 @@ Item {
       "sys=/run/omavrything/omavrything.sock; usr=$1; " +
       "if [ -S \"$sys\" ] && [ -w \"$sys\" ]; then echo system; " +
       "elif [ -n \"$usr\" ] && [ -S \"$usr\" ] && [ -w \"$usr\" ]; then echo user; " +
+      "elif [ -S \"$sys\" ]; then echo locked; " +
       "elif [ -f /usr/lib/systemd/system/omavrythingd.service ]; then echo starting; " +
       "else echo none; fi",
       "probe", root.userSocketDir !== "" ? root.userSocketDir + "/omavrything.sock" : ""]
@@ -704,20 +728,39 @@ Item {
       waitForEnd: true
       onStreamFinished: {
         var which = text.trim()
-        if (which === "system") {
-          root.socketPath = "/run/omavrything/omavrything.sock"
+        if (which === "system" || which === "user") {
+          root.socketPath = which === "system"
+            ? "/run/omavrything/omavrything.sock"
+            : root.userSocketDir + "/omavrything.sock"
           root.daemonUnitPresent = true
-        } else if (which === "user") {
-          root.socketPath = root.userSocketDir + "/omavrything.sock"
-          root.daemonUnitPresent = true
+          root.daemonSocketLocked = false
+          root.probeRecoveryLeft = 0
+          // Quickshell's Socket auto-reconnects only a connection that never
+          // established, and `connected: root.opened` re-runs setConnected
+          // only when `opened` CHANGES: after a restart or crash the old
+          // connection died while `opened` stayed true, so without re-arming
+          // the binding the overlay stays disconnected for the rest of the
+          // session even though the daemon is back (the "wait for reconnect"
+          // restart flow and the crash-revive path were structurally dead).
+          // Bounce the binding (one hidden frame) to reconnect and refresh.
+          if (root.opened && !sock.connected) {
+            root.opened = false
+            Qt.callLater(function() {
+              root.opened = true
+              root.rebuild()
+            })
+          }
         } else {
           root.socketPath = ""
           root.daemonAvailable = false
           // "starting": neither socket is reachable but the system unit is
           // installed — a transient state (daemon restarting, systemd
-          // backoff). "none": no socket and no unit. Either way there is
-          // nothing to connect to yet; only the footer text differs.
-          root.daemonUnitPresent = which === "starting"
+          // backoff). "locked": the system socket exists but this session
+          // cannot write to it (no session ACL after a restart) — NOT
+          // transient, and the row must say so. "none": no socket and no
+          // unit. Either way there is nothing to connect to yet.
+          root.daemonUnitPresent = which === "starting" || which === "locked"
+          root.daemonSocketLocked = which === "locked"
           // A recovery chain is pending (setup/restart just succeeded):
           // retry — Type=simple means the daemon can bind AFTER the
           // triggering command returned.
@@ -726,7 +769,6 @@ Item {
             probeRetry.restart()
           }
         }
-        if (which === "system" || which === "user") root.probeRecoveryLeft = 0
         if (root.pendingOpen) {
           root.pendingOpen = false
           if (which === "system" || which === "user") {
@@ -734,7 +776,18 @@ Item {
             root.rebuild()
             Qt.callLater(root.focusInput)
           } else {
-            root.opened = false
+            // Daemon not reachable (or its socket is not writable): open
+            // anyway. A dead keybind with zero feedback reads as "the keybind
+            // is broken", and the settings panel's "System daemon → Set up"
+            // row — the documented first-run setup path — lives INSIDE this
+            // window, so the window must exist in exactly the state that row
+            // was built for. daemonAvailable stays false, so the "Search
+            // daemon unavailable" empty state explains itself; the bounded
+            // probe chain below picks a daemon that appears up without a
+            // re-summon.
+            root.opened = true
+            root.rebuild()
+            Qt.callLater(root.focusInput)
           }
         }
       }
@@ -750,13 +803,35 @@ Item {
     }
     onConnectionStateChanged: {
       root.daemonAvailable = sock.connected
-      if (!sock.connected) root.pendingQuerySeqs = []
-      if (sock.connected && root.opened) root.rebuild()
+      if (!sock.connected) {
+        root.pendingQuerySeqs = []
+        // Crash recovery with no user action: systemd revives the unit
+        // (Restart=on-failure, 5 s backoff). Re-arm a bounded probe chain so
+        // the overlay follows the daemon back up; the chain self-terminates
+        // when the budget is spent and is only re-armed here from a CLEAN
+        // budget (probeRecoveryLeft === 0), so a daemon that never comes
+        // back cannot spin it forever.
+        if (root.opened && root.probeRecoveryLeft === 0) {
+          root.probeRecoveryLeft = 8
+          probeRetry.restart()
+        }
+      }
+      if (sock.connected && root.opened) {
+        root.rebuild()
+        // A reconnect while the settings panel is open means the daemon came
+        // back (restart, crash-revive): the panel's config/volumes/version
+        // were loaded while the daemon was still binding and hold errors —
+        // reload them so the panel follows the daemon up instead of showing
+        // "Daemon unavailable" forever.
+        if (root.settingsOpen) root.openSettings()
+      }
       // The restart flow holds "Restarting…" until the daemon is reachable
       // again (a successful restart tears the socket down and rebinds it).
       // A LATER reconnect also clears a failed restart: the daemon came back
       // (possibly via the user's own recovery), and the row must stop
-      // showing the scary error while the socket is fine.
+      // showing the scary error while the socket is fine. (Reachable since
+      // the probe re-arms the binding on a resolved socket — before that fix
+      // this branch could never fire mid-session.)
       if (sock.connected
           && root.socketPath === "/run/omavrything/omavrything.sock"
           && (root.daemonRestartState === "running"
@@ -789,7 +864,6 @@ Item {
     stdout: StdioCollector { waitForEnd: true }
     stderr: StdioCollector { id: daemonSetupStderr; waitForEnd: true }
     onExited: function(exitCode) {
-      startedOk = false
       if (exitCode === 0) {
         root.daemonSetupState = "idle"
         // Re-probe the socket NOW: socketProbe is not periodic (it runs at
@@ -856,18 +930,18 @@ Item {
       }
     }
     onExited: function(exitCode) {
-      startedOk = false
       if (exitCode === 0) {
         // The socket is (about to be) down: re-probe so `daemonAvailable`
         // follows the daemon back up, and re-load the settings data so the
         // version footer and volume list reflect the restarted daemon. The
-        // state clears on reconnect (see the Socket handler below) or when
-        // the watchdog fires. The probe retry chain covers systemd's
+        // state clears on reconnect (see the Socket handler) or when the
+        // watchdog fires. The probe retry chain covers systemd's
         // Type=simple window (`restart` returns before the daemon binds).
+        // The watchdog is NOT restarted here: it was armed at request time
+        // and keeps bounding the whole flow.
         root.probeRecoveryLeft = 8
         socketProbe.running = true
         if (root.settingsOpen) root.openSettings()
-        daemonRestartWatchdog.restart()
       } else {
         root.daemonRestartState = "failed"
         if (exitCode === 126) {
@@ -1553,10 +1627,17 @@ Item {
                   if (root.daemonSetupState === "failed") {
                     return root.daemonSetupError !== "" ? root.daemonSetupError : "Setup failed"
                   }
-                  // The unit is installed but no socket is reachable: a
-                  // transient state (restarting, or systemd's restart
-                  // backoff). Do not invite a re-install during it.
-                  if (root.daemonUnitPresent) return "Installed — daemon starting…"
+                  // The unit is installed but no socket is reachable. A
+                  // writable-socket miss is transient (restarting, or
+                  // systemd's restart backoff) — do not invite a re-install
+                  // during it. An existing-but-unwritable socket is NOT
+                  // transient (no session ACL after a restart): say what to
+                  // do instead of "starting…" forever.
+                  if (root.daemonUnitPresent) {
+                    return root.daemonSocketLocked
+                      ? "Installed — access restricted: log out and back in"
+                      : "Installed — daemon starting…"
+                  }
                   return "Not installed — click to set up"
                 }
                 textFormat: Text.PlainText
@@ -1564,6 +1645,7 @@ Item {
                 opacity: {
                   if (root.daemonSetupState === "running") return 0.6
                   if (root.daemonSetupState === "failed") return 0.85
+                  if (!setupMouse.enabled) return 0.6
                   return setupMouse.containsMouse ? 0.95 : 0.6
                 }
                 font.family: root.fontFamily
@@ -1573,8 +1655,14 @@ Item {
                   id: setupMouse
                   anchors.fill: parent
                   hoverEnabled: true
-                  cursorShape: root.daemonSetupState === "running"
-                    ? Qt.BusyCursor : Qt.PointingHandCursor
+                  // Installed and idle (starting / access-restricted): not
+                  // clickable. The click runs bootstrap --force — a pointless
+                  // polkit prompt while the daemon is merely restarting, and
+                  // a re-install is exactly the wrong advice while the socket
+                  // is access-restricted.
+                  enabled: !(root.daemonUnitPresent && root.daemonSetupState === "idle")
+                  cursorShape: !enabled ? Qt.ArrowCursor
+                    : (root.daemonSetupState === "running" ? Qt.BusyCursor : Qt.PointingHandCursor)
                   onClicked: root.runDaemonSetup()
                 }
               }
