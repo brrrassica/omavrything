@@ -168,12 +168,12 @@ Request:
 {"method":"search","q":"report 2024","limit":8,"offset":0}
 ```
 
-- `method` — optional; defaults to `search`. The discriminator is present so
+- `method`: optional; defaults to `search`. The discriminator is present so
   control methods can be added without a breaking change.
-- `q` — the query. Space-separated terms are ANDed (case-insensitive substring
+- `q`: the query. Space-separated terms are ANDed (case-insensitive substring
   over the full path).
-- `limit` — optional; defaults to 100, capped at 1000.
-- `offset` — optional; number of leading matches to skip, for paging. Defaults
+- `limit`: optional; defaults to 100, capped at 1000.
+- `offset`: optional; number of leading matches to skip, for paging. Defaults
   to 0 and is clamped to the maximum result window (10,000); a larger offset
   returns an empty page.
 
@@ -277,7 +277,7 @@ omavry config set <key> <value>    # set a value (D-Bus, polkit)
 ```
 
 > **Note:** `omavry mount` remounts the volume READ-ONLY so the daemon can
-> use the faster MFT path — the desktop then has no write access to that
+> use the faster MFT path; the desktop then has no write access to that
 > partition while the daemon runs. Unmount it (`omavry unmount-volume`) to
 > return it to the desktop writable.
 
@@ -300,8 +300,8 @@ watch set. If `max_user_watches` is exhausted, the affected directories are
 reported and the periodic rescan acts as the safety net.
 
 A background scheduler re-walks the roots and reconciles the index (adding new
-entries, dropping stale ones) only when the system is idle — measured from
-`/proc/loadavg`, `/proc/stat`, and `/proc/diskstats` — and only every
+entries, dropping stale ones) only when the system is idle (measured from
+`/proc/loadavg`, `/proc/stat`, and `/proc/diskstats`) and only every
 `--scan-interval` seconds (default 900; 0 disables). The walk runs outside the
 index lock and the reconcile holds it only briefly, so a rescan neither blocks
 searches for the duration of the traversal nor clones the index. `--no-watch`
@@ -331,16 +331,16 @@ one and ultimately to a fresh scan.
 On load, each root is validated against the mount table and its filesystem
 identity (device, btrfs subvolume generation, and the root directory's mtime as
 a non-btrfs staleness watermark). Roots whose identity or filesystem kind
-changed — or that are new — are rescanned; roots that are no longer configured
+changed, or that are new, are rescanned; roots that are no longer configured
 are dropped. A snapshot that fails to load triggers a full cold scan.
 
 ## NTFS
 
 NTFS partitions are detected with `blkid` (falling back to a boot-sector OEM
-check) and indexed by reading the **MFT directly from the raw device** — no
-mount is required for indexing. The reader is a pure-Rust implementation in
+check) and indexed by reading the **MFT directly from the raw device** (no
+mount is required for indexing). The reader is a pure-Rust implementation in
 `omavrything-ntfs` (the alternative documented in
-[ADR-006](decisions.md#adr-006)): it parses the boot sector, reads the `$MFT`
+[ADR-006](decisions.md#adr-006-ntfs-access)): it parses the boot sector, reads the `$MFT`
 record to obtain the MFT's run list, then walks every MFT record and
 reconstructs paths from `$FILE_NAME` parent references.
 
@@ -374,7 +374,7 @@ Search scans the index, narrowed by the candidate index when the query allows
 it; a broad query that cannot be narrowed still scales with the index size.
 Three tools measure it:
 
-- **End-to-end benchmark** — [`scripts/benchmark.sh`](../scripts/benchmark.sh)
+- **End-to-end benchmark**: [`scripts/benchmark.sh`](../scripts/benchmark.sh)
   drives a real daemon over the Unix socket and reports wall-clock latency
   distributions (p50/p95/p99/max) for selective, broad, and no-match queries,
   the cold-scan indexing throughput, and search latency *while the index is
@@ -390,7 +390,7 @@ Three tools measure it:
 
   It needs `python3` and the `omavrythingd` binary (`bin/` or `/usr/bin`).
 
-- **Standalone profiler** — builds a synthetic index and times a query (or a
+- **Standalone profiler**: builds a synthetic index and times a query (or a
   simulated burst of typing) with a stage-by-stage breakdown:
 
   ```sh
@@ -402,7 +402,7 @@ Three tools measure it:
   when it detects one. On a 1M-record index a broad query is ~6-18 ms; selective
   queries are narrowed by the candidate index and are much faster.
 
-- **Daemon query profiler** — set `OMAVRYTHING_PROFILE=1` when starting the
+- **Daemon query profiler**: set `OMAVRYTHING_PROFILE=1` when starting the
   daemon and every search logs a breakdown to stderr:
 
   ```sh
@@ -426,7 +426,7 @@ runs the release binary.
   root); a user-run daemon therefore serves the socket search path but not D-Bus
   control.
 - NTFS live updates use the periodic rescan; USN journal parsing is implemented
-  but not yet wired into the index ([ADR-006](decisions.md#adr-006)).
+  but not yet wired into the index ([ADR-006](decisions.md#adr-006-ntfs-access)).
 - An NTFS root is validated by its mount point's device identity, so if the
   partition is not mounted at startup its MFT-indexed entries are dropped and
   re-indexed when it is mounted again.

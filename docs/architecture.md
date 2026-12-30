@@ -3,7 +3,7 @@
 Technical design for `omavrything`, a recreation of Voidtools Everything for
 Omarchy Quattro (4.x).
 
-**Target platform:** Omarchy Quattro (4.x) — Hyprland, `omarchy-shell`
+**Target platform:** Omarchy Quattro (4.x): Hyprland, `omarchy-shell`
 (Quickshell/Qt), Arch Linux. No backwards compatibility with earlier Omarchy
 releases.
 
@@ -325,7 +325,7 @@ flowchart TD
   fallback. A udev netlink monitor triggers the hotplug pass on block-device
   changes.
 - **MFT read:** `omavrything-ntfs` reads the MFT directly from the raw block
-  device — no mount required for indexing. This is the Everything approach and is
+  device (no mount required for indexing). This is the Everything approach and is
   the fastest path. The reader is a **pure-Rust** implementation (ADR-006), so
   there is no C dependency or FFI surface.
 - **USN journal:** parsing is implemented in `omavrything-ntfs`, but live USN
@@ -336,7 +336,7 @@ flowchart TD
   `/run/omavrything/ntfs/<uuid>`. The daemon only indexes a **read-only** mount,
   so the MFT read cannot set the volume's dirty bit (B12). A **pre-existing**
   writable mount (a udisks2 auto-mount at login) is left exactly as the desktop
-  created it during automatic discovery (startup/hotplug) — the daemon does not
+  created it during automatic discovery (startup/hotplug); the daemon does not
   remount a mount it does not own. It is only remounted read-only when the
   volume's UUID is listed in `ntfs_remount_readonly`, or when the user issues an
   explicit `MountNtfs`/`MountVolume`. A writable mount that is not remounted is
@@ -381,8 +381,8 @@ flowchart TD
   hardcoded defaults, and the height grows with the result count up to the cap.
   Keyboard navigation (`Up`/`Down`/`PageUp`/`PageDown`/`Enter`), `Esc` dismisses.
   `Enter` opens the selected result, or the top result when no cursor is active.
-  The search field is a **custom, non-native input** — a focusable `Item` that
-  renders the query with a `Text` element and edits it from `Keys.onPressed` —
+  The search field is a **custom, non-native input**: a focusable `Item` that
+  renders the query with a `Text` element and edits it from `Keys.onPressed`,
   not a `TextInput`. On Qt 6.12 a native editable `TextInput` connects to
   `QClipboard::dataChanged` and synchronously reads foreign text over the Wayland
   transfer with no aggregate byte limit and no total deadline, so a streaming

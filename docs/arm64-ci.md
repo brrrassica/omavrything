@@ -9,14 +9,14 @@ runs where, and how to register the arm64 runner.
 
 | Stage | x86_64 (self-hosted Arch runner) | arm64 (Raspberry Pi 4, Debian) |
 |---|---|---|
-| PR validation | hosted jobs; plus `cross-check aarch64` — `cargo check --target aarch64-unknown-linux-gnu` (installs `aarch64-linux-gnu-gcc`: C-compiling build scripts like alloca's probe the target CC even without linking) | — |
+| PR validation | hosted jobs; plus `cross-check aarch64`, `cargo check --target aarch64-unknown-linux-gnu` (installs `aarch64-linux-gnu-gcc`: C-compiling build scripts like alloca's probe the target CC even without linking) | — |
 | Push CI (develop/main) | full suite; plus `cross-check` | `test-arm64`: fmt, clippy, test, test --release in an Arch container |
 | Release / gate builds | host x86_64 archive **and** the cross-compiled `aarch64` archive (digest-pinned, verified together) | — |
 | Plugin bootstrap / installer | `omavrything-<version>-x86_64.zip` | `omavrything-<version>-aarch64.zip`; `fetch-daemon.sh` and `install.sh` pick the asset by `uname -m` |
 
 The arm64 job deliberately does **not** run the performance budgets: they are
 calibrated on the x86_64 runner, and a Pi would fail them on hardware speed
-alone. It also does not run the smoke install test yet — that needs a
+alone. It also does not run the smoke install test yet; that needs a
 Debian-compatible pass over `scripts/install.sh` first (the install is
 systemd/dbus-based, but untested on Debian); add it once the runner is stable.
 
@@ -26,7 +26,7 @@ architecture coverage is the hosted `cross-check` job.
 
 ## Why the cross build uses rustup, not the Arch rust package
 
-Arch's `rust` package ships std for the host target only — there is no
+Arch's `rust` package ships std for the host target only: there is no
 `aarch64-unknown-linux-gnu` std in `/usr/lib/rustlib/`. The cross build
 therefore installs the **pinned rustup toolchain 1.99.1** (the same compiler
 release as the pinned Arch rust the host build uses) with the aarch64 std, into
@@ -62,7 +62,7 @@ mkdir -p ~/actions-runner && cd ~/actions-runner
 sudo ./svc.sh install && sudo ./svc.sh start
 ```
 
-The job matches on `[self-hosted, linux, ARM64]` — the default labels a
+The job matches on `[self-hosted, linux, ARM64]`, the default labels a
 linux-arm64 runner self-registers with; only `--labels` here is belt-and-braces.
 No cache volumes are required on the Pi: the job uses `actions/cache` with
 workspace-local paths instead of the bind-mounted cache scheme the x86_64

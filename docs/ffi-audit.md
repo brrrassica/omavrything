@@ -72,9 +72,9 @@ no raw write path anywhere in the workspace.
 Mounting is delegated to external tools, never done by writing to the kernel
 directly:
 
-- **udisks2** — the D-Bus API is preferred (so the desktop sees the partition),
+- **udisks2**: the D-Bus API is preferred (so the desktop sees the partition),
   with `udisksctl mount -o ro` as a fallback.
-- **`ntfs3` fallback** — a private read-only mount at
+- **`ntfs3` fallback**: a private read-only mount at
   `/run/omavrything/ntfs/<uuid>`.
 
 Both are spawned as subprocesses. The daemon's systemd unit grants only the

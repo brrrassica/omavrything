@@ -6,7 +6,7 @@ of `docs/` reference them by number.
 
 ---
 
-## ADR-001 — Privilege model and indexing scope
+## ADR-001: Privilege model and indexing scope
 
 **Decision:** A single **system daemon** (`omavrythingd`, a `systemd` system
 service) indexes all mounted filesystems and handles NTFS directly. It runs as
@@ -14,7 +14,7 @@ the dedicated `omavrything` user with only the capabilities it needs, not as
 full root.
 
 **Rationale:** Closest to Everything's "index everything" model and the simplest
-process model — one owner of the index, one place that touches raw devices and
+process model: one owner of the index, one place that touches raw devices and
 mounts. Avoids the coordination overhead of a user daemon plus a privileged
 helper.
 
@@ -27,7 +27,7 @@ user daemon only with udisks2 mounts and no raw MFT access.
 
 ---
 
-## ADR-002 — Daemon language
+## ADR-002: Daemon language
 
 **Decision:** **Rust** for the daemon, core library, NTFS reader, and CLI.
 
@@ -40,7 +40,7 @@ conventions of the author's prior Omarchy projects.
 
 ---
 
-## ADR-003 — Index storage
+## ADR-003: Index storage
 
 **Decision:** **In-RAM index + periodic on-disk snapshot** for warm start.
 
@@ -58,7 +58,7 @@ SQLite FTS.
 
 ---
 
-## ADR-004 — IPC transport
+## ADR-004: IPC transport
 
 **Decision:** **Unix domain socket** for the search hot path + **D-Bus** for
 control and status.
@@ -77,7 +77,7 @@ custom binary framing (faster, harder to consume from QML).
 
 ---
 
-## ADR-005 — Live updates and rescans
+## ADR-005: Live updates and rescans
 
 **Decision:** **inotify** for live updates + **idle-gated periodic rescans**.
 
@@ -90,12 +90,12 @@ daemon from competing with foreground work.
 rescan is the safety net. Idle detection reads `/proc/loadavg`, `/proc/stat`,
 `/proc/diskstats`, and the login1 idle hint.
 
-**Alternatives considered:** fanotify (whole-FS, needs root — viable since the
+**Alternatives considered:** fanotify (whole-FS, needs root, viable since the
 daemon has the needed capabilities, but more complex); polling only.
 
 ---
 
-## ADR-006 — NTFS access
+## ADR-006: NTFS access
 
 **Decision:** A **pure-Rust NTFS reader** for MFT enumeration and USN journal
 parsing; the daemon mounts read-only via the **kernel `ntfs3`** driver for
@@ -118,7 +118,7 @@ unsafe FFI surface); shelling out to `ntfsprogs` (simplest, slowest, fragile).
 
 ---
 
-## ADR-007 — UI model
+## ADR-007: UI model
 
 > **Superseded by ADR-008** for the focus mechanism; the persistent bar and
 > summoned results window remain.
@@ -140,7 +140,7 @@ a standalone always-visible panel.
 
 ---
 
-## ADR-008 — Search bar focus mechanism
+## ADR-008: Search bar focus mechanism
 
 **Decision:** The **bar widget is a visual mirror** and a **companion overlay**
 hosts the input and results. The overlay is a `PanelWindow` with
@@ -163,7 +163,7 @@ the spike); a standalone always-visible panel.
 
 ---
 
-## ADR-009 — Search semantics
+## ADR-009: Search semantics
 
 **Decision:** Case-insensitive **substring** matching over the **name and full
 path**, with **space-separated AND terms**, ranked by match position, name vs
@@ -178,7 +178,7 @@ majority of real queries without the complexity of regex/glob or a query parser.
 
 ---
 
-## ADR-010 — Initial release scope
+## ADR-010: Initial release scope
 
 **Decision:** The initial release ships btrfs/ext4/xfs/f2fs traversal + inotify;
 NTFS MFT read-only; substring search with AND terms; the action is open file;
@@ -197,7 +197,7 @@ regex/glob; a minimal release without NTFS.
 
 ---
 
-## ADR-011 — Feasibility-first milestone ordering
+## ADR-011: Feasibility-first milestone ordering
 
 **Decision:** Order the work **vertical-slice-first**: the first milestone is an
 `omarchy-shell` UI spike (persistent search bar, hotkey focus, floating results
@@ -219,7 +219,7 @@ proven.
 
 ---
 
-## ADR-012 — Scratchpad UI shape
+## ADR-012: Scratchpad UI shape
 
 **Decision:** The search UI is a **centered scratchpad tile** (~70% width x up to
 70% height) with **high transparency** (>40%), containing the input at the top
@@ -238,14 +238,14 @@ to `QClipboard::dataChanged` and synchronously reads the foreign text over the
 Wayland transfer with no aggregate byte limit and no total deadline, so a
 streaming clipboard owner could stall or exhaust the shared shell with no paste
 action and no field focus. A custom input has no AMBIENT clipboard connection
-(amended 2026-12-30: v0.3.0 added an explicit, bounded Ctrl+V paste — `timeout 1`,
-8 KiB cap, plain text only — so the no-ambient-property still holds).
+(amended 2026-12-30: v0.3.0 added an explicit, bounded Ctrl+V paste (`timeout 1`,
+8 KiB cap, plain text only), so the no-ambient-property still holds).
 
 **Alternatives considered:** A wider top-anchored window; a narrow dropdown.
 
 ---
 
-## ADR-013 — Result columns
+## ADR-013: Result columns
 
 **Decision:** Each result row shows **name** (basename), **size**, **modified**
 (mtime), and **path** (parent directory), with a header row.
@@ -261,7 +261,7 @@ format them compactly.
 
 ---
 
-## ADR-014 — Bar widget query mirror
+## ADR-014: Bar widget query mirror
 
 **Decision:** The bar widget mirrors the query typed in the scratchpad, so it
 reacts to every keystroke. The mirror is carried over a small runtime file
@@ -281,7 +281,7 @@ scratchpad (per-monitor query state); a daemon pub/sub channel.
 
 ---
 
-## ADR-015 — Settings menu
+## ADR-015: Settings menu
 
 **Decision:** The scratchpad exposes a **settings menu** opened from a **gear
 button** in its top-right corner. Settings include the tile opacity, snapshot
@@ -301,7 +301,7 @@ config. The cosmetic `background_opacity` key uses the `set-config` action
 
 ---
 
-## ADR-016 — Branching and release model
+## ADR-016: Branching and release model
 
 **Decision:** `main` is a **protected marketplace/release branch** that is never
 written to directly. All work lands on the **`develop`** integration branch via
@@ -328,13 +328,13 @@ gate on the marketplace-tracked branch); a `release/*` branch per version
 
 ---
 
-## ADR-017 — Evictable, image-backed index
+## ADR-017: Evictable, image-backed index
 
 **Decision:** The snapshot format is a **directly-mappable image** (v6): a
 header, a section table, and four 8-byte aligned sections (`ROOTS`, `RECORDS`,
 `PATHS`, `ROOT_STRINGS`). The `RECORDS` section is a contiguous `#[repr(C)]`
 `FileRecord` array cast directly from the mapping, so loading is an `mmap` plus
-header validation — no decode, no rebuild. The daemon's `IndexManager` **evicts**
+header validation: no decode, no rebuild. The daemon's `IndexManager` **evicts**
 the owned index to this image when idle; while evicted, only the mapping (file
 backed, reclaimable) and a resident path -> index map remain. A query while
 evicted reports `loading` and starts a **background materialization** of the
@@ -366,7 +366,7 @@ reduction); persisting the candidate index in the image (rejected: it is the
 largest component and the linear scan is fast enough); storing delta removals by
 path (rejected: the base scan would pay a per-match path check).
 
-## ADR-018 — Removable media is indexed only through the NTFS MFT path
+## ADR-018: Removable media is indexed only through the NTFS MFT path
 
 **Decision:** The generic filesystem walker **never** descends into
 `/run/media` (the udisks2 removable-media root): it is filtered out of the walk
@@ -379,7 +379,7 @@ auto-mount at login), the daemon's behaviour depends on who asked:
 * **Automatic discovery** (startup, hotplug) **never remounts** a mount it does
   not own. The desktop's options are left exactly as they are. The MFT path
   refuses the writable mount and the volume stays indexed by the generic walker
-  (read-only access) — or, on `/run/media`, is simply not indexed.
+  (read-only access), or, on `/run/media`, is simply not indexed.
 * **An explicit `ntfs_remount_readonly` UUID** in the config opts that specific
   volume in to automatic read-only remounting.
 * **An explicit `MountNtfs`/`MountVolume` request** remounts read-only, because
@@ -412,17 +412,17 @@ rescan of a volume the user explicitly mounted can still index it
 **Alternatives considered:** Keeping the walker indexing `/run/media` and only
 fixing the log (rejected: the read-only invariant stays bypassed and the volume
 is double-indexed); a transient remount (read-only for the MFT read, then
-read-write again — rejected: a race window where the desktop can write during
+read-write again, rejected: a race window where the desktop can write during
 the read, and the daemon's model is read-only mounts); a private second
 read-only mount of the same device (rejected: mounting one NTFS device twice is
 not reliably supported by the kernel driver).
 
 ---
 
-## ADR-019 — The plugin self-provisions the system daemon via polkit
+## ADR-019: The plugin self-provisions the system daemon via polkit
 
 > **Amended 2026-12-30:** the "self-provisions on first start" behavior was
-> REMOVED: the plugin never raises the polkit prompt on its own — not on
+> REMOVED: the plugin never raises the polkit prompt on its own: not on
 > shell startup, not on any timer (`Service.qml`'s header comment records the
 > rule; the 2026-12-04 marketplace finding is the reason). The mechanism below
 > (bootstrap.sh, pinned digests, `pkexec install.sh --from-plugin`) is
@@ -440,8 +440,8 @@ command. The system distribution (systemd unit, sysusers, tmpfiles, D-Bus and
 polkit policy, man page, config, and the installer) **stays in the plugin repo**.
 
 **Rationale:** `omarchy plugin add <url> --enable` must yield a working plugin
-with the full system daemon — the `omavrything` user/group, the systemd service,
-and the NTFS capabilities — without a manual `sudo` step. `pkexec` uses the
+with the full system daemon (the `omavrything` user/group, the systemd service,
+and the NTFS capabilities) without a manual `sudo` step. `pkexec` uses the
 default `org.freedesktop.policykit.exec` action, so no custom `.policy` file is
 needed for the first run (avoiding the chicken-and-egg of installing a policy
 that itself needs root). Omarchy ships a polkit agent in the session, and its own
@@ -475,26 +475,26 @@ A dismissal writes a marker so the prompt does not recur on every shell restart;
 `omarchy-shell tech.alatcerdas.omavrything setup` retries.
 
 **Alternatives considered:** Moving the system artefacts out of the plugin repo
-(the "Option A" direction in `plans/copyable-installer.md` — rejected: it splits
+(the "Option A" direction in `plans/copyable-installer.md`; rejected: it splits
 the distribution and still needs a privileged step); a committed prebuilt binary
 (rejected: arch-specific and stale); an unprivileged user-mode daemon (the
 fallback if the marketplace rejects the escalation).
 
 ---
 
-## ADR-020 — The plugin escalation runs a root-owned, digest-anchored launcher
+## ADR-020: The plugin escalation runs a root-owned, digest-anchored launcher
 
 **Decision:** The plugin bootstrap (`scripts/bootstrap.sh`) escalates through
-`/usr/lib/omavrything/privileged-install` — a root-owned launcher installed by
+`/usr/lib/omavrything/privileged-install`, a root-owned launcher installed by
 a *previous* root moment (the AUR package, or a manual
-`sudo scripts/install.sh`) — whenever it exists. The launcher digest-checks
+`sudo scripts/install.sh`) whenever it exists. The launcher digest-checks
 the plugin tree's `scripts/install.sh` against a root-owned pin
 (`/usr/lib/omavrything/installer-digests.txt`, mirrored from the reviewed
 source's `scripts/installer-digests.txt`, one `install.sh-<version>` line per
 release, append-only), copies the inputs the installer reads into a root-owned
 staging directory, and runs the staged copy. The plugin flow itself never
 writes anything under `/usr/lib/omavrything`, and `install.sh --from-plugin`
-never installs the launcher or re-records the trust anchors — a plugin-driven
+never installs the launcher or re-records the trust anchors (a plugin-driven
 install must not be able to plant the trust chain it is verified against.
 Missing anchor for the plugin's version exits 124 with re-anchor guidance (the
 system package predates the plugin); a digest mismatch exits 125.
@@ -508,7 +508,7 @@ performs lives inside the very file being swapped (issue #196, residual of the
 reviewed source closes it: the checked bytes are the executed bytes, and the
 anchor can only change through a reviewed commit or a root-owned package
 update. The first install on a system without any previous root moment keeps
-the direct-pkexec fallback — a deliberate, documented residual, bounded by the
+the direct-pkexec fallback, a deliberate, documented residual, bounded by the
 rule that pkexec is only ever raised by an explicit user action (ADR-019's
 amendment), because no root-owned trust data can exist before the first root
 moment by construction.
