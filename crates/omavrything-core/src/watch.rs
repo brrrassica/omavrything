@@ -116,41 +116,65 @@ impl Watcher {
                     self.failed.push(current);
                     continue;
                 }
-                Err(e) => return Err(e),
+                Err(_e) => {
+                    // ENOSPC is the only error with a dedicated recovery
+                    // story (the overflow cooldown + re-watch). Every other
+                    // watch-add failure — EACCES on a directory whose mode
+                    // changed mid-walk, ESTALE on a deleted tree — used to
+                    // abort the ENTIRE traversal: every directory still on
+                    // the stack was never watched and never recorded, so
+                    // the failed-set (and the targeted re-walk that reads
+                    // it) believed a subtree was covered that was not.
+                    // Record the path and keep walking, mirroring the
+                    // scanner's per-directory error handling. (No logging
+                    // here: core has no logging dependency — the failed set
+                    // itself is surfaced as unwatched_dirs in GetStatus.)
+                    self.failed.push(current);
+                    continue;
+                }
             }
 
-            if let Ok(rd) = fs::read_dir(&current) {
-                for entry in rd.flatten() {
-                    // Match the scanner: `file_type()` comes from `readdir`'s
-                    // `d_type` and does not follow symlinks. A symlinked
-                    // directory is indexed as one symlink record, so descending
-                    // through it would watch a subtree (and alias a watch
-                    // descriptor) that has no index entries.
-                    if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                        continue;
-                    }
-                    let path = entry.path();
-                    // Mountinfo prunes nested mounts that share the root's
-                    // device (bind mounts, subvolumes); the walk root itself
-                    // is, of course, entered.
-                    if path != dir && boundaries.contains(&path) {
-                        continue;
-                    }
-                    // Directories are stat'd here (as in the scanner) so the
-                    // device can be compared and cycles detected.
-                    let Ok(m) = entry.metadata() else {
-                        continue;
-                    };
-                    if let Some(root_dev) = root_dev {
-                        if m.dev() != root_dev {
-                            continue;
-                        }
-                    }
-                    if !visited.insert((m.dev(), m.ino())) {
-                        continue;
-                    }
-                    stack.push(path);
+            let rd = match fs::read_dir(&current) {
+                Ok(rd) => rd,
+                Err(_e) => {
+                    // Watched but unreadable: nothing below it is watched
+                    // either, and no future event will name its children.
+                    // Record the subtree so the failed-set stays the truth
+                    // for the re-walk/publish logic.
+                    self.failed.push(current);
+                    continue;
                 }
+            };
+            for entry in rd.flatten() {
+                // Match the scanner: `file_type()` comes from `readdir`'s
+                // `d_type` and does not follow symlinks. A symlinked
+                // directory is indexed as one symlink record, so descending
+                // through it would watch a subtree (and alias a watch
+                // descriptor) that has no index entries.
+                if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    continue;
+                }
+                let path = entry.path();
+                // Mountinfo prunes nested mounts that share the root's
+                // device (bind mounts, subvolumes); the walk root itself
+                // is, of course, entered.
+                if path != dir && boundaries.contains(&path) {
+                    continue;
+                }
+                // Directories are stat'd here (as in the scanner) so the
+                // device can be compared and cycles detected.
+                let Ok(m) = entry.metadata() else {
+                    continue;
+                };
+                if let Some(root_dev) = root_dev {
+                    if m.dev() != root_dev {
+                        continue;
+                    }
+                }
+                if !visited.insert((m.dev(), m.ino())) {
+                    continue;
+                }
+                stack.push(path);
             }
         }
         Ok(())
@@ -220,11 +244,19 @@ impl Watcher {
         };
         let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
         // SAFETY: `pfd` is a valid, single-element pollfd array.
-        let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
-        if rc < 0 {
-            return Err(io::Error::last_os_error());
+        // EINTR is retried (poll is NEVER restarted, not even with SA_RESTART
+        // — signal(7)); returning it as a hard error used to end the watch
+        // thread's inner loop on the first delivered signal.
+        loop {
+            let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+            if rc >= 0 {
+                return Ok(rc > 0);
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
         }
-        Ok(rc > 0)
     }
 
     /// Emit removals for moves that never paired with a `MOVED_TO`.

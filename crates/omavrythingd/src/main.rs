@@ -993,7 +993,21 @@ fn run_watcher(
                 let _ = events.send(IndexEvent::Changed { entries });
             }
             Err(err) => {
+                // A single transient read error (EINTR lands here when it
+                // races the read, EAGAIN on a spurious wake) used to kill
+                // the watch thread for the daemon's whole lifetime: live
+                // updates silently stopped after one log line. Retry on
+                // the transient kinds; a persistent failure still breaks,
+                // and the periodic/idle rescans remain the backstop.
                 error!(error = %err, "inotify read error");
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::Interrupted
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                ) {
+                    continue;
+                }
                 break;
             }
         }
