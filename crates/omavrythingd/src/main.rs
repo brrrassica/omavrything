@@ -790,20 +790,56 @@ fn with_lock_suffix(path: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// Cached system-bus connection for the login1 idle-hint query (issue #202).
+///
+/// The scheduler polls `IdleHint` every 5 s while the local monitor reports
+/// idle; opening a fresh `Connection::system()` per poll meant a full D-Bus
+/// handshake (auth + Hello) per poll on the machine's idle path. The
+/// connection is created and used only from the scheduler thread's runtime
+/// (the single `login1_idle_hint` call site), so the cached handle's internal
+/// tasks always have the same reactor. A broker restart (a dbus or polkit
+/// package update) tears the connection down; the property error then
+/// invalidates the cache and one fresh connect is attempted in the same
+/// poll. A failing connect leaves the cache empty and the next poll retries —
+/// the 5 s poll cadence is the reconnect backoff, mirroring the D-Bus
+/// service's own reconnect loop (dbus.rs).
+static LOGIN1_BUS: Mutex<Option<zbus::Connection>> = Mutex::new(None);
+
+/// Read `IdleHint` from login1 over an existing connection.
+async fn query_login1_idle_hint(connection: &zbus::Connection) -> Option<bool> {
+    let proxy = zbus::Proxy::new(
+        connection,
+        "org.freedesktop.login1",
+        "/org/freedesktop/login1",
+        "org.freedesktop.login1.Manager",
+    )
+    .await
+    .ok()?;
+    proxy.get_property::<bool>("IdleHint").await.ok()
+}
+
 /// Query the systemd login1 idle hint. Returns `None` when login1 is
 /// unavailable, in which case the caller must not treat it as a veto.
 fn login1_idle_hint(rt: &tokio::runtime::Runtime) -> Option<bool> {
     rt.block_on(async {
+        // Fast path: reuse the cached connection. On a property error the
+        // connection stays taken (dead) and one fresh connect is attempted
+        // below, in this poll.
+        let cached = LOGIN1_BUS.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(connection) = cached {
+            if let Some(idle) = query_login1_idle_hint(&connection).await {
+                if let Ok(mut slot) = LOGIN1_BUS.lock() {
+                    *slot = Some(connection);
+                }
+                return Some(idle);
+            }
+        }
         let connection = zbus::Connection::system().await.ok()?;
-        let proxy = zbus::Proxy::new(
-            &connection,
-            "org.freedesktop.login1",
-            "/org/freedesktop/login1",
-            "org.freedesktop.login1.Manager",
-        )
-        .await
-        .ok()?;
-        proxy.get_property::<bool>("IdleHint").await.ok()
+        let idle = query_login1_idle_hint(&connection).await?;
+        if let Ok(mut slot) = LOGIN1_BUS.lock() {
+            *slot = Some(connection);
+        }
+        Some(idle)
     })
 }
 
