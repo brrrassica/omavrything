@@ -14,7 +14,8 @@ omarchy plugin add https://github.com/brrrassica/omavrything.git --enable
 The plugin does NOT install the daemon on its own. No polkit prompt is ever
 raised automatically (a deliberate rule after the 2026-12-04 marketplace
 finding): setting up the system daemon is an **explicit user action** from the
-search overlay's settings panel — gear icon → **System daemon → Set up** — or
+search overlay's settings panel — gear icon → the **System daemon** row
+("Not installed — click to set up") — or
 the `omarchy-shell tech.alatcerdas.omavrything setup` IPC. The setup fetches
 the release binaries and verifies them against SHA-256 digests pinned in the
 reviewed source (`scripts/daemon-checksums.txt`), then escalates with
@@ -37,9 +38,10 @@ tracked in issue #196 for a future cycle.
 The bootstrap compares the installed daemon's `--version` with the plugin
 manifest. After a plugin update it re-runs the installer for the new version
 instead of treating the old binary as "already installed", so a security fix in
-the reviewed source reaches existing installations without a manual step. The
-checksum pins in `scripts/daemon-checksums.txt` must include the new version, or
-the fetch and installer refuse to proceed. The pins must be committed before
+the reviewed source reaches existing installations once the user runs the
+setup action (see the Update section of the README). The checksum pins in
+`scripts/daemon-checksums.txt` must include the new version, or the fetch and
+installer refuse to proceed. The pins must be committed before
 the `v<version>` tag is pushed, so there is no post-release digest push — the
 tagged tree is the pinned tree.
 

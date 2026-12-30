@@ -64,7 +64,13 @@ allowed to connect.
 
    Group membership only applies to **new** sessions: log out and back in. The
    installer also applies a socket ACL for the current session, so the widget
-   works immediately without a re-login.
+   works immediately after the install — but that ACL dies with the session
+   and is **not** reapplied when the daemon restarts later (the panel's
+   "Restart daemon", an installer re-run, or systemd reviving the service).
+   If you are not in the `omavrything` group, every daemon restart leaves
+   search dead for the rest of the session and the panel says
+   "Installed — access restricted: log out and back in". The durable fix is
+   the group membership above.
 
 4. **A stale root-owned socket or lock.** If the daemon was once run as root, the
    socket and its `<socket>.lock` file are root-owned and a user-run daemon
@@ -314,9 +320,10 @@ daemon unavailable" and no authentication dialog appears.
 
 Nothing is wrong yet: **the plugin never prompts on its own.** Installing the
 system daemon is an explicit action — open the search overlay (click the bar
-widget or press the hotkey), open the settings panel, and click
-**System daemon → Set up** (or run `omarchy-shell tech.alatcerdas.omavrything
-setup`). Only THAT raises the pkexec prompt, which needs a **polkit
+widget or press the hotkey), open the settings panel, and click the
+**System daemon** row ("Not installed — click to set up"; or run
+`omarchy-shell tech.alatcerdas.omavrything setup`). Only THAT raises the pkexec
+prompt, which needs a **polkit
 authentication agent** running in the session. Omarchy ships one as a shell
 plugin (`omarchy.polkit`); it runs inside the `omarchy-shell` process, so it does
 **not** appear as a separate process in `pgrep` — do not conclude "no agent" from

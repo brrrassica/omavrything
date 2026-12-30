@@ -78,8 +78,10 @@ sudo mkdir -p /home/github-runner/ci-selfhost-cache/{pacman-pkg,locks,cargo}
 docker pull archlinux@sha256:996c3a1d6b0d87b01242f6fcd8cfa3ad3eece1a67ab5c8f108e20af1d7b97bdd
 ```
 
-The workflow ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)) has nine
-job roles (the three cargo-compiling ones in two runner variants):
+The workflow ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)) has ten
+job roles (the three cargo-compiling ones in two runner variants; the
+checksums-superset pinning job is described in the release-pinning section
+below):
 
 - **build** — `cargo fmt --check`, `cargo clippy -D warnings`, and `cargo test`
   (debug and release). A separate `cargo build` was dropped: `cargo test`

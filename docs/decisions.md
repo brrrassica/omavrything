@@ -427,7 +427,8 @@ not reliably supported by the kernel driver).
 > rule; the 2026-12-04 marketplace finding is the reason). The mechanism below
 > (bootstrap.sh, pinned digests, `pkexec install.sh --from-plugin`) is
 > unchanged, but it runs only on an explicit user action: the search overlay's
-> settings panel (**System daemon → Set up**) or the `setup` IPC target.
+> settings panel (the **System daemon** row, "Not installed — click to set
+> up") or the `setup` IPC target.
 > ADR-019's bootstrap-on-first-start description is historical.
 
 **Decision (historical):** The `omarchy-shell` plugin **self-provisions** the system daemon.

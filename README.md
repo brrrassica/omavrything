@@ -38,7 +38,7 @@ overlay's settings panel**:
    the hotkey below and press it.
 2. With the daemon not installed the overlay opens with a
    "Search daemon unavailable" notice — open the settings panel (gear icon)
-   and click **System daemon → Set up**.
+   and click the **System daemon** row ("Not installed — click to set up").
 3. **Authenticate once** in the Omarchy polkit dialog. The plugin fetches the
    release binaries and verifies them against SHA-256 digests pinned in the
    reviewed source (`scripts/daemon-checksums.txt`); the installer re-verifies
@@ -170,17 +170,22 @@ Update the plugin and then bring the daemon along:
 
 ```sh
 omarchy plugin update tech.alatcerdas.omavrything
-omarchy-shell tech.alatcerdas.omavrything setup   # or: overlay → gear → System daemon → Set up
+omarchy-shell tech.alatcerdas.omavrything setup
 ```
 
-The plugin restarts with the new QML. The system daemon is a separate binary:
-the setup action compares the installed daemon's `--version` against the plugin
-manifest and re-runs the installer when the daemon is older than the plugin
-(authenticate once in the polkit dialog) — the fetch verifies the new release
-against the digests pinned in the reviewed source, so an update can only install
-binaries the reviewed tree pinned. If the version footer at the bottom of the
-settings panel says "(version mismatch)", the daemon is behind the plugin — run
-the setup action.
+`omarchy plugin update` refreshes a marketplace/git checkout (it needs the
+clone's `.git`; an install from an extracted archive is refreshed by
+re-extracting and re-running its `sudo ./scripts/install.sh`). The plugin
+restarts with the new QML. The system daemon is a separate binary: the setup
+action re-runs the installer **unconditionally** (`bootstrap.sh --force` —
+authenticate once in the polkit dialog), which is what you want after every
+plugin update regardless of what `--version` reports. The fetch verifies the
+release against the digests pinned in the reviewed source, so an update can
+only install binaries the reviewed tree pinned. The settings panel's version
+footer says "(version mismatch)" whenever the plugin's and the daemon's
+versions differ — run the setup action when you see it. (The panel's
+"System daemon" row only offers setup while the daemon is *unavailable*; with
+the daemon up, the `omarchy-shell … setup` command above is the path.)
 
 ## Removal
 

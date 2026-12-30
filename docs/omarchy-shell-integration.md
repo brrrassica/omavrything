@@ -94,7 +94,8 @@ QML. See [`troubleshooting.md`](troubleshooting.md#the-search-bar-does-not-appea
 ## Install and enable
 
 The standard path is the marketplace one-liner, which installs and enables the
-plugin and lets it self-provision the system daemon:
+plugin; the system daemon is set up afterwards as an explicit action (next
+section):
 
 ```sh
 omarchy plugin add https://github.com/brrrassica/omavrything.git --enable
@@ -119,8 +120,8 @@ rule after the 2026-12-04 marketplace finding: a background process that can
 spawn a root installer unattended is exactly the pattern that got plugins
 pulled from marketplaces). Two explicit triggers exist:
 
-1. The search overlay's settings panel: **System daemon → Set up** (visible
-   while the daemon is unavailable).
+1. The search overlay's settings panel: the **System daemon** row, which reads
+   "Not installed — click to set up" (visible while the daemon is unavailable).
 2. The `setup` IPC target:
 
    ```sh
