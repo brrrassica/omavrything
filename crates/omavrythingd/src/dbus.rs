@@ -495,13 +495,47 @@ impl Manager {
         self.index
             .with_index_mut(|idx| idx.add_root(&mount_point, kind));
         let _indexing = volumes::IndexingGuard::new(&device);
-        run_rescan(
-            Arc::clone(&self.index),
-            Arc::clone(&self.config),
-            self.events.clone(),
-            &mount_point.display().to_string(),
-        )
-        .await?;
+        // The targeted rescan of this mount can be superseded by any other
+        // scan winning the generation (an explicit Rescan, a concurrent
+        // SetConfig("excludes") — which always rescans — a second concurrent
+        // mount, or the watcher's overflow recovery). Failing the MOUNT for
+        // that would: report an error after the volume is already mounted,
+        // skip remember_volume (the volume is forgotten across restarts),
+        // and — worst — leave the volume's existing entries unindexed
+        // forever: full rescans drop /run/media roots and the watcher only
+        // sees events from now on. Retry a bounded number of times — every
+        // retry bumps the generation itself, so it takes the walk slot as
+        // soon as the current walk yields — and if it still cannot win,
+        // log loudly and finish the mount anyway.
+        let target = mount_point.display().to_string();
+        let mut indexed = false;
+        for attempt in 0..10u32 {
+            match run_rescan(
+                Arc::clone(&self.index),
+                Arc::clone(&self.config),
+                self.events.clone(),
+                &target,
+            )
+            .await
+            {
+                Ok(_) => {
+                    indexed = true;
+                    break;
+                }
+                Err(err) if err.to_string().contains("superseded") => {
+                    warn!(device = %device.display(), attempt, "mount rescan superseded; retrying");
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        if !indexed {
+            error!(
+                device = %device.display(),
+                root = %target,
+                "mount rescan repeatedly superseded; the volume's existing entries are not indexed — run 'omavry rescan --root <mount point>' once the other scan finishes"
+            );
+        }
         // Remember the stable filesystem UUID, not the volatile device path
         // (marketplace finding, 2026-12-04). A volume whose filesystem has no
         // UUID has no stable identifier and is not remembered: a path-only
@@ -747,13 +781,33 @@ async fn run_rescan(
         if cancel.cancelled() {
             // Superseded or shutting down: discard the partial plan. The
             // caller tells the user via the returned error; the error
-            // bookkeeping stays with whichever scan is still current.
-            return Err(zbus::fdo::Error::Failed(
-                "rescan superseded or daemon shutting down".into(),
-            ));
+            // bookkeeping stays with whichever scan is still current. The
+            // two outcomes are distinct so callers can react differently —
+            // a superseded scan is worth retrying (the newer walk will end
+            // and free the slot), a shutdown is not.
+            let superseded = task_config
+                .generation_cell()
+                .load(std::sync::atomic::Ordering::Relaxed)
+                != generation;
+            return Err(zbus::fdo::Error::Failed(if superseded {
+                "rescan superseded by a newer scan".into()
+            } else {
+                "daemon shutting down".into()
+            }));
         }
         let report = task_index.with_index_mut(|idx| apply_rescan(idx, plan));
-        task_config.set_last_scan_errors(report.errors, report.error_paths.clone());
+        // Only the scan that is STILL the current generation owns the error
+        // bookkeeping (mirrors rescan_roots in main.rs): this scan's
+        // with_index_mut can land after a newer scan's, and an unguarded
+        // set_last_scan_errors would wipe the newer walk's error sample
+        // with a partial-walk one.
+        if task_config
+            .generation_cell()
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == generation
+        {
+            task_config.set_last_scan_errors(report.errors, report.error_paths.clone());
+        }
         Ok((report.entries as u64, report.errors as u64))
     })
     .await
