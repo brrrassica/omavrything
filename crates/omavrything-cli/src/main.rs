@@ -94,7 +94,9 @@ fn main() {
         }
         "help" | "-h" | "--help" => print_help(),
         "-V" | "--version" => {
-            println!("omavry {VERSION}");
+            // Guarded like every other stdout write: an EPIPE here must exit
+            // 0 (the intended code for --version), not panic with 101.
+            print_line(&format!("omavry {VERSION}"));
             std::process::exit(0);
         }
         other => {
@@ -162,7 +164,7 @@ fn print_line(line: &str) {
     }
 }
 
-/// Write one line to stderr, exiting quietly with 0 on a broken pipe.
+/// Write one line to stderr, ignoring write errors.
 ///
 /// The stdout incident (`print_line`/`print_summary`, this file) was fixed for
 /// success output only — every *error and usage* path still used raw
@@ -170,14 +172,18 @@ fn print_line(line: &str) {
 /// the `head` exit races any stderr write: an unguarded `eprintln!` panics
 /// ("failed printing to stderr", exit 101), swallowing the real diagnostic and
 /// — under the smoke script's `set -e` — killing the run. The intended exit
-/// code is applied by the CALLER after this returns; only the write itself is
-/// guarded (EPIPE exits 0 first, exactly like `print_summary`).
+/// code is applied by the CALLER after this returns — every call site is
+/// followed by an explicit `exit`/`return` with its own code — so a broken
+/// stderr pipe must NOT exit here at all: exiting 0 on EPIPE would replace
+/// the caller's intended 1/2 precisely in the scenario this function was
+/// written for (issue #204). A failed write therefore falls through silently
+/// and the caller's code stands; further writes on the dead pipe fail the
+/// same way. (`print_summary` differs: its callers exit 0 anyway, so exiting
+/// 0 on EPIPE there is the intended code.)
 fn eprint_line(line: &str) {
     use std::io::Write;
     let mut err = std::io::stderr().lock();
-    if writeln!(err, "{line}").is_err() {
-        std::process::exit(0);
-    }
+    let _ = writeln!(err, "{line}");
 }
 
 /// Write the summary line to stderr, exiting quietly with 0 on a broken pipe.
