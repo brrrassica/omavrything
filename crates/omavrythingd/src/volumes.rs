@@ -474,9 +474,12 @@ fn flush(
 /// Probe a single device's filesystem type with `blkid`.
 pub fn probe_fstype(device: &Path) -> Option<String> {
     let device_str = device.to_string_lossy();
+    // `--` before the device: the string arrives from a (polkit-gated)
+    // caller, and a value starting with `-` would otherwise be permuted by
+    // getopt and parsed as options.
     let output = crate::ntfs::run_command_timeout(
         "blkid",
-        &["-o", "value", "-s", "TYPE", &device_str],
+        &["-o", "value", "-s", "TYPE", "--", &device_str],
         PROBE_TIMEOUT,
     )
     .ok()?;

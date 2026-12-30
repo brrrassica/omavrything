@@ -708,7 +708,16 @@ fn prepare_socket(path: &Path) -> io::Result<()> {
         let (uid, gid) = match peer::group_gid(SOCKET_GROUP) {
             Some(gid) => (u32::MAX, gid),
             None => match sudo_invoker() {
-                Some(owner) => owner,
+                Some(owner) => {
+                    // No `omavrything` group exists: the invoker's SUDO_GID is
+                    // their PRIMARY group, which on some hosts is shared by
+                    // every user (a common `users` group) — 0660 would then
+                    // admit all of them at the kernel gate. On this fallback
+                    // path the socket serves the invoking session alone, so
+                    // mode 0600.
+                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+                    owner
+                }
                 None => return Ok(()),
             },
         };

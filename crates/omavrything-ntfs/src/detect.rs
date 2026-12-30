@@ -104,7 +104,9 @@ pub fn is_ntfs_device(path: &Path) -> io::Result<bool> {
 /// Probe a single device with `blkid`, returning it when it is NTFS.
 pub fn probe_blkid(device: &Path) -> Option<NtfsPartition> {
     let device_str = device.to_string_lossy();
-    let output = run_blkid_timeout(&["-o", "export", &device_str])?;
+    // `--` before the device: see probe_fstype in the daemon's volumes.rs
+    // (a dash-led string must not become getopt options).
+    let output = run_blkid_timeout(&["-o", "export", "--", &device_str])?;
     if !output.status.success() {
         return None;
     }
