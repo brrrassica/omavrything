@@ -11,7 +11,10 @@
 //! (re-indexing when it returns).
 
 use std::collections::{HashMap, HashSet};
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -862,6 +865,167 @@ pub fn drop_mount_entries(index: &IndexManager, mount_point: &Path) -> bool {
         );
     }
     dropped
+}
+
+/// The lock file guarding the private-mount root (issue #201).
+///
+/// A dot-file name: mount points created under the root use device basenames
+/// or UUIDs, which never start with a dot, so the lock cannot collide with a
+/// mount point, and it is a plain file, never a live mount, so the stale-mount
+/// reconciliation and shutdown sweep (which act on `/proc/mounts` entries)
+/// never touch it.
+const MOUNT_ROOT_LOCK_NAME: &str = ".daemon-lock";
+
+/// Exclusive access to the private-mount root, held for the process lifetime.
+///
+/// The per-socket singleton (`acquire_singleton` in main.rs) does not exclude
+/// a second instance started with a custom `--socket`: both instances share
+/// the fixed [`PRIVATE_MOUNT_ROOT`] and its ownership state (`mounts.state`),
+/// and the newcomer's startup reconciliation ([`reconcile_stale_mounts`]) or
+/// shutdown sweep ([`unmount_all_private`]) would lazy-unmount the RUNNING
+/// instance's live read-only NTFS mounts. A second flock on a lock file
+/// inside the root excludes every instance that can touch the root, whatever
+/// its socket path.
+///
+/// The file is created and held with the same rigor as the daemon singleton:
+/// a fresh inode via `create_new` (never write through an inode this call did
+/// not create), `O_NOFOLLOW` on the already-exists path, and a regular-file +
+/// ownership check before use.
+///
+/// Returns the held lock file. `Ok(None)` means this uid cannot operate the
+/// root at all (the usual case: a developer instance whose user has no write
+/// access to the 0750 `omavrything:omavrything` root created by tmpfiles): it
+/// cannot mount there (the same permission error fails at mount time) and
+/// cannot unmount the mounts that are there (it is not the mounting uid), so
+/// there is nothing to exclude it from; it runs without private NTFS mounts,
+/// exactly as before. An `Err` is fatal in the caller: the root is in use by
+/// another instance, or the lock path is not usable.
+pub(crate) fn acquire_mount_root_lock() -> Result<Option<File>, io::Error> {
+    acquire_mount_root_lock_at(Path::new(PRIVATE_MOUNT_ROOT))
+}
+
+/// [`acquire_mount_root_lock`] over an explicit root (testable).
+fn acquire_mount_root_lock_at(root: &Path) -> Result<Option<File>, io::Error> {
+    let lock_path = root.join(MOUNT_ROOT_LOCK_NAME);
+    // This uid cannot operate the root at all: every private-mount operation
+    // would fail with the same permission error, so continue without NTFS
+    // private mounts instead of failing startup.
+    let run_without = |err: &io::Error| -> Result<Option<File>, io::Error> {
+        warn!(
+            root = %root.display(),
+            error = %err,
+            "ntfs: private-mount root is not accessible to this user; running without private NTFS mounts"
+        );
+        Ok(None)
+    };
+    if let Err(err) = std::fs::create_dir_all(root) {
+        if err.kind() == io::ErrorKind::PermissionDenied {
+            return run_without(&err);
+        }
+        return Err(io::Error::other(format!(
+            "cannot create the private-mount root {}: {err}",
+            root.display()
+        )));
+    }
+    let file = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&lock_path)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            // The lock path is predictable, so never write through an inode
+            // this call did not create, and only use a regular file of this
+            // uid's or root's (mirrors `acquire_singleton`).
+            let meta = match std::fs::symlink_metadata(&lock_path) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                    return run_without(&err);
+                }
+                Err(err) => return Err(err),
+            };
+            if !meta.is_file() {
+                return Err(io::Error::other(format!(
+                    "{} is not a regular file; refusing to use it as the private-mount-root lock",
+                    lock_path.display()
+                )));
+            }
+            let euid = omavrything_core::sys::current_uid();
+            if meta.uid() != euid && meta.uid() != 0 {
+                return Err(io::Error::other(format!(
+                    "{} is owned by another user; refusing to use it as the private-mount-root lock",
+                    lock_path.display()
+                )));
+            }
+            // O_NOFOLLOW closes the check-then-open race with a planted symlink.
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&lock_path)
+            {
+                Ok(file) => file,
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                    // A lock file this uid may not open: an earlier root
+                    // instance left a root-owned lock behind. A uid that
+                    // cannot write the root is harmless and continues; a uid
+                    // that CAN write the root must not run unsupervised.
+                    if !path_is_writable(root) {
+                        return run_without(&err);
+                    }
+                    return Err(io::Error::other(format!(
+                        "{} exists but cannot be opened by this uid; if no omavrythingd \
+                         is running, remove the stale lock file",
+                        lock_path.display()
+                    )));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            // Cannot create the lock file: usually a uid with no write access
+            // to the root. If the root were writable this would be an odd
+            // state (a read-only /run?); fail closed rather than run
+            // unsupervised.
+            if !path_is_writable(root) {
+                return run_without(&err);
+            }
+            return Err(io::Error::other(format!(
+                "cannot create the private-mount-root lock {}: {err}",
+                lock_path.display()
+            )));
+        }
+        Err(err) => return Err(err),
+    };
+    // SAFETY: `file` is a valid open fd; `flock` has no other preconditions.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::WouldBlock {
+            return Err(io::Error::other(format!(
+                "{} is already held: another omavrythingd instance is using the \
+                 private-mount root {}",
+                lock_path.display(),
+                root.display()
+            )));
+        }
+        return Err(err);
+    }
+    Ok(Some(file))
+}
+
+/// Whether this (effective) uid has write access to `path`. Root always does.
+fn path_is_writable(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    if omavrything_core::sys::current_uid() == 0 {
+        return true;
+    }
+    match std::ffi::CString::new(path.as_os_str().as_bytes()) {
+        Ok(c) => (unsafe { libc::access(c.as_ptr(), libc::W_OK | libc::X_OK) }) == 0,
+        Err(_) => false,
+    }
 }
 
 /// Reconcile the private-mount root on startup: unmount stale daemon-created
@@ -1762,6 +1926,78 @@ mod tests {
         assert!(reloaded.is_known("AAAA-BBBB"));
         assert_eq!(reloaded.len(), 1);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mount_root_lock_is_exclusive() {
+        // Issue #201: a second instance touching the private-mount root —
+        // whatever its --socket — must be refused while the first holds it,
+        // and the lock must be free again after the first exits.
+        let dir =
+            std::env::temp_dir().join(format!("omavrything-ntfs-rootlock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = acquire_mount_root_lock_at(&dir)
+            .expect("the first lock must be taken")
+            .expect("an accessible root yields the lock file");
+        let err = acquire_mount_root_lock_at(&dir).unwrap_err();
+        assert!(err.to_string().contains("already held"), "{err}");
+        drop(first);
+        assert!(
+            acquire_mount_root_lock_at(&dir).is_ok(),
+            "the lock must be free again after the holder exits"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mount_root_lock_refuses_a_tampered_lock_path() {
+        // Same rigor as the daemon singleton: the predictable lock path is
+        // never used through an inode this call did not create.
+        let dir = std::env::temp_dir().join(format!(
+            "omavrything-ntfs-rootlock-tamper-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A directory squatting at the lock path.
+        std::fs::create_dir_all(dir.join(".daemon-lock")).unwrap();
+        let err = acquire_mount_root_lock_at(&dir).unwrap_err();
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+        // A symlink planted at the lock path.
+        let dir2 = std::env::temp_dir().join(format!(
+            "omavrything-ntfs-rootlock-symlink-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir2);
+        std::fs::create_dir_all(&dir2).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", dir2.join(".daemon-lock")).unwrap();
+        let err = acquire_mount_root_lock_at(&dir2).unwrap_err();
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn mount_root_lock_degrades_on_an_unwritable_root() {
+        // A uid that cannot write the private-mount root cannot mount there
+        // or unmount the service's mounts, so it runs without private NTFS
+        // mounts instead of failing startup. Root bypasses the permission
+        // checks, so the degraded path only exists for non-root.
+        use std::os::unix::fs::PermissionsExt as _;
+        if omavrything_core::sys::current_uid() == 0 {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "omavrything-ntfs-rootlock-acc-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let got = acquire_mount_root_lock_at(&dir).expect("degraded, not fatal");
+        assert!(got.is_none(), "an unwritable root must yield no lock file");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
