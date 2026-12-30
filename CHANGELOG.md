@@ -9,8 +9,8 @@ Notable changes to `omavrything`. The format follows
 ### Fixed
 
 The first full self-audit cycle (three passes: component review, diff/security
-review, and a dedicated D-Bus/cross-system/authorization pass) — 24 commits of
-hardening, no behavior or protocol changes.
+review, and a dedicated D-Bus/cross-system/authorization pass) — hardening
+commits only, no behavior or protocol changes.
 
 - **Installer trust path** (#196-class): `install.sh`'s upgrade anchor no
   longer refuses every archive-to-archive upgrade (the filtered embedded pin
@@ -50,7 +50,20 @@ hardening, no behavior or protocol changes.
   with AccessDenied while the code and docs both accepted root);
   `Introspectable`/`Peer` are allowed (busctl introspect works); a failed
   excludes-reconcile rescan is logged instead of dropped; two sync file reads
-  in async methods moved under `spawn_blocking`.
+  in async methods moved under `spawn_blocking`; the service retries
+  connect/register/request_name every 10 s instead of going permanently
+  bus-less after a dbus-broker restart, and the unit orders itself
+  `After=dbus.service`.
+- **Cross-system**: the unit's memory limits are sized to measurements
+  (`MemoryHigh` 3G→4G, `MemoryMax` 4G→5G; the stale comment claimed a test
+  size ~10× below the observed 2.9 G peak — docs corrected too); the login1
+  idle hint is only queried when the local monitor already reports idle (it
+  opened a fresh system-bus connection every 5 s poll); `unmount()` keys
+  success on the mount point it was given (a same-device double mount made
+  success read as failure); `SetConfig("log_level")` no longer discards
+  `OMAVRYTHING_LOG`'s per-target directives; the `RuntimeDirectory=`
+  rationale in the unit, installer and troubleshooting is now factually
+  correct.
 - **Authorization hardening**: the no-group dev fallback socket is 0600
   (owner-only) instead of 0660 to the invoker's primary group; device strings
   reach `blkid` behind `--`; `ExecStopPost` sweeps from the kernel mount
