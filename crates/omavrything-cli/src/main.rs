@@ -134,6 +134,13 @@ fn parse_rescan_args(args: &[String]) -> Result<Option<String>, String> {
                 "usage: omavry rescan [--root <path>] (unexpected argument: {arg})"
             ));
         };
+        // An empty path is never a real root — and the daemon reads an EMPTY
+        // root as "all roots", so `--root=` and `--root ''` would launch the
+        // heaviest mutating operation there is, exactly like the
+        // missing-value case did.
+        if value.as_deref() == Some("") {
+            return Err("usage: omavry rescan [--root <path>] (--root needs a path)".to_string());
+        }
         if value.is_some() && root.is_some() {
             return Err("usage: omavry rescan [--root <path>] (--root given twice)".to_string());
         }
@@ -635,5 +642,13 @@ mod rescan_args_tests {
     #[test]
     fn root_twice_is_a_usage_error() {
         assert!(parse_rescan_args(&s(&["--root=/a", "--root", "/b"])).is_err());
+    }
+
+    #[test]
+    fn an_empty_root_value_is_a_usage_error_not_a_full_rescan() {
+        // The daemon reads an EMPTY root as "all roots": `--root=` (or
+        // `--root ''`) must not become the heaviest mutating operation.
+        assert!(parse_rescan_args(&s(&["--root="])).is_err());
+        assert!(parse_rescan_args(&s(&["--root", ""])).is_err());
     }
 }
