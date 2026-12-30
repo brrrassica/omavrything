@@ -901,7 +901,7 @@ fn watch_created_dir(watcher: &mut Watcher, path: &Path) {
         .map(|m| m.is_dir())
         .unwrap_or(false);
     if is_dir {
-        let _ = watcher.watch_dir(path);
+        watcher.watch_dir(path);
     }
 }
 
