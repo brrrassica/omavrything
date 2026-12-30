@@ -258,7 +258,7 @@ old_man="$plugin_dest/manifest.json.pre-restart-$$"
 had_qml=0
 had_man=0
 as_user rm -rf "$stage" "$old_qml" "$old_man"
-as_user mkdir -p "$stage/shell" "$plugin_dest/shell"
+as_user mkdir -p "$stage/shell/omavrything" "$plugin_dest/shell"
 as_user install -m644 manifest.json "$stage/manifest.json"
 as_user install -m644 shell/omavrything/*.qml "$stage/shell/omavrything/"
 if [[ -e "$plugin_dest/shell/omavrything" ]]; then

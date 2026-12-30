@@ -88,8 +88,13 @@ if [[ -x "$DAEMON" ]] || [[ -S "$SOCKET" ]]; then
   if [[ "$force" == 0 && -n "$manifest_version" && "$installed_version" == "$manifest_version" ]]; then
     log "omavrythingd $installed_version is already installed (use --force to reinstall)"
     exit 0
+  elif [[ -n "$manifest_version" && "$installed_version" == "$manifest_version" ]]; then
+    # The documented update path runs --force right after a plugin update, so
+    # the common case here is EQUAL versions — "differs" would read as an error.
+    log "omavrythingd $installed_version matches the plugin; reinstalling (--force)"
+  else
+    log "omavrythingd ${installed_version:-unknown} differs from plugin ${manifest_version:-unknown}; updating"
   fi
-  log "omavrythingd ${installed_version:-unknown} differs from plugin ${manifest_version:-unknown}; updating"
 fi
 
 # A previous dismissal: do not nag on every shell restart. The marker records
