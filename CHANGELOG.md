@@ -118,7 +118,12 @@ mount-root exclusion); each is listed below.
   `/run/omavrything/ntfs/.daemon-lock` (same creation rigor as the socket
   singleton) excludes every instance that can touch the root; an instance
   without write access to the root keeps starting, without private NTFS
-  mounts, as before.
+  mounts, as before. The lock is taken only by instances that operate the
+  root (`ntfs` enabled): an NTFS-disabled daemon never reconciles, sweeps, or
+  watches the root, so it has nothing to exclude — taking the lock
+  unconditionally made two concurrent NTFS-disabled instances (integration
+  tests, a developer's second daemon) fatal to each other for no protective
+  gain.
 - **#202 — the login1 idle hint reuses a cached system-bus connection**
   instead of performing a full D-Bus handshake per 5 s poll while the machine
   is idle; a broker restart invalidates the cache and reconnects on the next
@@ -129,6 +134,16 @@ mount-root exclusion); each is listed below.
   `/proc/mounts` entry came first), and a pre-existing mount that vanishes
   between mount-table reads falls through to a fresh private mount instead of
   indexing a root that no longer exists.
+
+### Security
+
+- **zbus 6.9.0 → 6.10.0** ([RUSTSEC-2026-0740](https://github.com/z-galaxy/zbus/pull/2272),
+  CVSS 7.1 AV:L/A:H): on a bus, a single crafted message from any peer could
+  make a service use up to 3 GiB of memory or end its connection to the bus —
+  and the daemon is a root service on the system bus, where any local user may
+  send it messages. The patched zbus ignores such messages and bounds the
+  memory a message and a handshake may take. The lock also drops the yanked
+  `pin-project-lite 0.2.17` (→ 0.2.19).
 
 ## [0.3.0] — 2026-12-29
 
