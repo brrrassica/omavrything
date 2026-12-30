@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+# Root-owned launcher for the omavrything installer (issue #196).
+#
+# WHY THIS EXISTS. scripts/bootstrap.sh escalates with pkexec to run the
+# plugin tree's scripts/install.sh. The plugin tree is user-writable, and
+# pkexec resolves the program path AFTER the polkit dialog is accepted, so a
+# user-level process can swap install.sh in the authorization-to-exec window;
+# every snapshot/verification the installer performs lives inside the very
+# file that can be swapped. This helper breaks that chain: it lives at a
+# root-owned path (installed by a previous root moment — the AUR package or a
+# manual `sudo scripts/install.sh`), digest-checks the plugin's installer
+# against a root-owned pin, copies the inputs the installer reads into a
+# root-owned staging directory, and runs the STAGED copy. A file swapped after
+# authorization is never executed, and the checked bytes are exactly the
+# executed bytes.
+#
+# The remaining trust step is the same as the direct path: install.sh verifies
+# the binaries against the digests pinned in the reviewed source, and against
+# the root-owned /usr/lib/omavrything/daemon-checksums.txt recorded by the
+# previous install (the upgrade trust anchor). What this helper adds is that
+# the code performing all of it is the anchored one.
+#
+# Installed by: packaging/PKGBUILD and scripts/install.sh (root paths only).
+# NEVER by the plugin bootstrap itself: a --from-plugin install must not be
+# able to plant the trust chain it will later be verified against.
+#
+# Usage (from bootstrap.sh via pkexec; not a user-facing command):
+#   privileged-install --plugin-root <dir> --bindir <dir> --version <v>
+#                      [--no-verify]
+#
+# Exit codes:
+#   0       installed
+#   other   the staged install.sh's exit code (passed through)
+#   124     this version has no anchored installer digest: the system package
+#           predates the plugin. Re-anchor by updating the system package, or
+#           run the manual installer once from the updated tree:
+#           `sudo scripts/install.sh` (see docs/troubleshooting.md).
+#   125     the plugin's install.sh does not match the anchored digest for its
+#           version; the plugin tree is not the reviewed source it claims to
+#           be. Do not retry; investigate the tree.
+#   126/127 are pkexec's own (authentication dismissed / could not execute);
+#           bootstrap.sh maps them.
+set -euo pipefail
+
+# The root-owned directory holding the trust anchors this helper reads.
+# Both files are installed by a previous root moment and are never written
+# from the plugin flow.
+LIB_DIR="/usr/lib/omavrything"
+INSTALLER_DIGESTS="$LIB_DIR/installer-digests.txt"
+
+plugin_root=""
+bindir=""
+version=""
+no_verify=0
+
+usage() {
+  echo "usage: privileged-install --plugin-root <dir> --bindir <dir> --version <v> [--no-verify]" >&2
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --plugin-root)
+      [[ $# -ge 2 ]] || { usage; exit 1; }
+      plugin_root="$2"
+      shift 2
+      ;;
+    --bindir)
+      [[ $# -ge 2 ]] || { usage; exit 1; }
+      bindir="$2"
+      shift 2
+      ;;
+    --version)
+      [[ $# -ge 2 ]] || { usage; exit 1; }
+      version="$2"
+      shift 2
+      ;;
+    --no-verify)
+      no_verify=1
+      shift
+      ;;
+    *)
+      usage
+      exit 1
+      ;;
+  esac
+done
+
+[[ -n "$plugin_root" && -n "$bindir" && -n "$version" ]] || { usage; exit 1; }
+
+if [[ "$(id -u)" != 0 ]]; then
+  echo "error: privileged-install must run as root (it is the pkexec target)" >&2
+  exit 1
+fi
+
+# The anchor must be present and readable. It is installed root-owned 0444;
+# a missing file means no previous root moment ever installed this helper's
+# trust data — which cannot happen when the helper itself exists (both are
+# installed together), so treat it as tampering rather than first install.
+[[ -f "$INSTALLER_DIGESTS" ]] || {
+  echo "error: $INSTALLER_DIGESTS is missing; the installer trust anchor was removed" >&2
+  echo "       re-anchor with the system package or a manual 'sudo scripts/install.sh'" >&2
+  exit 124
+}
+expected="$(awk -v f="install.sh-$version" '$2 == f { print $1; exit }' "$INSTALLER_DIGESTS")"
+if [[ -z "$expected" ]]; then
+  echo "error: no anchored installer digest for version $version in $INSTALLER_DIGESTS" >&2
+  echo "       the installed system package predates this plugin; re-anchor by updating" >&2
+  echo "       the package, or run 'sudo scripts/install.sh' once from the updated tree" >&2
+  echo "       (see docs/troubleshooting.md, 'Re-anchoring the privileged installer')" >&2
+  exit 124
+fi
+
+# Stage what install.sh reads from its own tree, root-owned, and check the
+# staged bytes — copy first, hash second, exec third: a swap of the
+# user-writable source during the copy changes nothing that is executed,
+# because only the staged copy is hashed and run.
+stage="$(mktemp -d /var/tmp/omavrything-privileged.XXXXXX)"
+cleanup() { rm -rf "$stage"; }
+trap cleanup EXIT
+
+for item in scripts data shell LICENSE README.md manifest.json; do
+  [[ -e "$plugin_root/$item" ]] || {
+    # shell/ and the docs are optional; everything else is required.
+    case "$item" in
+      shell | LICENSE | README.md) continue ;;
+      *)
+        echo "error: the plugin tree is missing $plugin_root/$item" >&2
+        exit 1
+        ;;
+    esac
+  }
+  cp -a "$plugin_root/$item" "$stage/$item"
+done
+
+actual="$(sha256sum "$stage/scripts/install.sh" | awk '{print $1}')"
+if [[ "$actual" != "$expected" ]]; then
+  echo "error: the plugin's install.sh (sha256 $actual) does not match the anchored" >&2
+  echo "       digest for version $version ($expected) in $INSTALLER_DIGESTS" >&2
+  echo "       the plugin tree is not the reviewed source it claims to be; refusing" >&2
+  exit 125
+fi
+
+# The fetched binaries are staged too, so the bytes install.sh later stages
+# and hashes are already root-owned copies of one point in time.
+[[ -x "$bindir/omavrythingd" && -x "$bindir/omavry" ]] || {
+  echo "error: $bindir does not contain the omavrythingd and omavry binaries" >&2
+  exit 1
+}
+cp -a "$bindir" "$stage/bin"
+
+# Run the staged installer as a child (not exec) so this staging directory is
+# removed on every path; PKEXEC_UID is inherited from pkexec.
+install_args=(--from-plugin --bindir "$stage/bin")
+if [[ "$no_verify" == 1 ]]; then
+  install_args+=(--no-verify)
+fi
+rc=0
+"$stage/scripts/install.sh" "${install_args[@]}" || rc=$?
+exit "$rc"

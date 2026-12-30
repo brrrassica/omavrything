@@ -395,6 +395,33 @@ never becomes available.
    scripts/doctor.sh
    ```
 
+## Re-anchoring the privileged installer (bootstrap exits 124/125)
+
+The plugin bootstrap escalates through the root-owned
+`/usr/lib/omavrything/privileged-install` launcher, which only runs an
+installer whose SHA-256 is anchored for the plugin's version (see
+[ADR-020](decisions.md#adr-020--the-plugin-escalation-runs-a-root-owned-digest-anchored-launcher)).
+Two refusals are possible:
+
+- **Exit 124 — "no anchored installer digest for version X".** The installed
+  system package (or last manual install) predates the plugin tree, so the
+  launcher has no digest pin for the version asking to run. Re-anchor by
+  updating the system package (`pacman -Syu` for AUR installs), or run the
+  manual installer once from the updated tree — a root moment, which installs
+  the launcher and the fresh digest pin:
+
+  ```sh
+  sudo scripts/install.sh          # from the updated checkout or archive
+  ```
+
+  Afterwards the plugin flow works again for that version.
+
+- **Exit 125 — "does not match the anchored digest".** The plugin tree's
+  `install.sh` is not the reviewed source the anchor was recorded from. Do
+  not retry; re-install the plugin from a trusted source, and investigate the
+  tree (a plugin directory that changed underneath you is the threat this
+  check exists for).
+
 ## The daemon will not start
 
 - **`Address already in use` / lock held.** Another daemon owns the socket. Stop

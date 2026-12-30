@@ -9,8 +9,11 @@ Notable changes to `omavrything`. The format follows
 ### Fixed
 
 The first full self-audit cycle (three passes: component review, diff/security
-review, and a dedicated D-Bus/cross-system/authorization pass) — hardening
-commits only, no behavior or protocol changes.
+review, and a dedicated D-Bus/cross-system/authorization pass), plus the seven
+findings it left open as issues (#196, #199–204) — all fixed in this release.
+Unlike the earlier audit commits, several of these change behavior or the
+D-Bus protocol where the fix requires it (typed error names, re-authorization,
+mount-root exclusion); each is listed below.
 
 - **Installer trust path** (#196-class): `install.sh`'s upgrade anchor no
   longer refuses every archive-to-archive upgrade (the filtered embedded pin
@@ -44,7 +47,9 @@ commits only, no behavior or protocol changes.
   64 KiB request-line cap, which a legitimate page of long paths crossed);
   an empty response (clean EOF) gets its own truthful error; `omavry rescan
   --root=` / `--root ""` are usage errors instead of a silent full rescan;
-  every CLI stderr write is EPIPE-guarded.
+  every CLI stderr write is EPIPE-guarded, and the guard no longer exits 0 on
+  a broken stderr pipe — the caller's intended failure code (1/2) now stands
+  in piped runs instead of a masked success (#204).
 - **D-Bus**: `GetConfig`/`ListRoots` are now permitted to root at the bus
   layer (the policy only allowed the group, so `sudo omavry config get` died
   with AccessDenied while the code and docs both accepted root);
@@ -75,6 +80,55 @@ commits only, no behavior or protocol changes.
   self-provisioning claims); update and removal paths documented end-to-end
   (marketplace users included); socket-access/ACL and log-precedence
   corrections; the site's nav gained the benchmarks and arm64-ci pages.
+
+### Fixed — the open audit issues (#196, #199–204)
+
+- **#196 — the pkexec installer can no longer be swapped after
+  authorization.** The plugin bootstrap now escalates through the root-owned
+  `/usr/lib/omavrything/privileged-install` launcher (installed by the AUR
+  package or a manual `sudo scripts/install.sh`): it digest-checks the
+  plugin's `install.sh` against the root-owned installer digest pin
+  (`scripts/installer-digests.txt`, one append-only line per release),
+  stages the inputs root-owned, and runs the staged copy — checked bytes are
+  executed bytes. Missing anchor exits 124 with re-anchor guidance; a digest
+  mismatch exits 125. `install.sh --from-plugin` never writes
+  `/usr/lib/omavrything`; the manual/archive path installs the launcher and
+  re-records the anchors; `install.sh` self-checks against the anchored
+  digest for its version when one exists. First installs without a previous
+  root moment keep the documented direct-pkexec residual
+  ([ADR-020](docs/decisions.md), docs/troubleshooting.md).
+- **#199 — the scan supersession outcome is a typed D-Bus error.** `Rescan`
+  (and the daemon's internal callers) report
+  `tech.alatcerdas.omavrything.Superseded` / `ShuttingDown` / `UnknownRoot` /
+  `Panicked` instead of a generic `Failed` whose message was matched with
+  `contains("superseded")` — a reworded message would have silently broken
+  MountVolume's bounded retry. The client recognizes the zbus reply-timeout
+  shape and `omavry mount-volume` explains what a 600 s method timeout means
+  while the inline indexing walk is still running.
+- **#200 — socket authorization is re-checked on live connections.** A user
+  removed from the `omavrything` group (or whose socket ACL was cleared) used
+  to keep search access for as long as their connection stayed up. Each
+  connection re-runs the authorization check at most every 5 s; a revoked
+  peer gets an error response and the connection is dropped. Root and the
+  daemon's own uid short-circuit, so the common case pays no NSS cost.
+- **#201 — the private-mount root is covered by its own lock.** The per-socket
+  singleton did not exclude a daemon started with a custom `--socket`; its
+  startup reconciliation or shutdown sweep could lazy-unmount the RUNNING
+  instance's live read-only NTFS mounts. A second flock on
+  `/run/omavrything/ntfs/.daemon-lock` (same creation rigor as the socket
+  singleton) excludes every instance that can touch the root; an instance
+  without write access to the root keeps starting, without private NTFS
+  mounts, as before.
+- **#202 — the login1 idle hint reuses a cached system-bus connection**
+  instead of performing a full D-Bus handshake per 5 s poll while the machine
+  is idle; a broker restart invalidates the cache and reconnects on the next
+  poll.
+- **#203 — same-device double-mount edges.** The daemon now prefers its own
+  private read-only mount when a device is mounted both by the desktop and
+  privately (the B12 writable-mount decision used to hinge on whichever
+  `/proc/mounts` entry came first), and a pre-existing mount that vanishes
+  between mount-table reads falls through to a fresh private mount instead of
+  indexing a root that no longer exists.
 
 ## [0.3.0] — 2026-12-29
 

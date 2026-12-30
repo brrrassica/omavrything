@@ -479,3 +479,44 @@ A dismissal writes a marker so the prompt does not recur on every shell restart;
 the distribution and still needs a privileged step); a committed prebuilt binary
 (rejected: arch-specific and stale); an unprivileged user-mode daemon (the
 fallback if the marketplace rejects the escalation).
+
+---
+
+## ADR-020 — The plugin escalation runs a root-owned, digest-anchored launcher
+
+**Decision:** The plugin bootstrap (`scripts/bootstrap.sh`) escalates through
+`/usr/lib/omavrything/privileged-install` — a root-owned launcher installed by
+a *previous* root moment (the AUR package, or a manual
+`sudo scripts/install.sh`) — whenever it exists. The launcher digest-checks
+the plugin tree's `scripts/install.sh` against a root-owned pin
+(`/usr/lib/omavrything/installer-digests.txt`, mirrored from the reviewed
+source's `scripts/installer-digests.txt`, one `install.sh-<version>` line per
+release, append-only), copies the inputs the installer reads into a root-owned
+staging directory, and runs the staged copy. The plugin flow itself never
+writes anything under `/usr/lib/omavrything`, and `install.sh --from-plugin`
+never installs the launcher or re-records the trust anchors — a plugin-driven
+install must not be able to plant the trust chain it is verified against.
+Missing anchor for the plugin's version exits 124 with re-anchor guidance (the
+system package predates the plugin); a digest mismatch exits 125.
+
+**Rationale:** `pkexec` resolves the program path after the polkit dialog is
+accepted. Executing the plugin tree's `install.sh` directly left a
+swap-after-authorization window: a user-level process could replace the
+installer in that window, and every snapshot/verification the installer
+performs lives inside the very file being swapped (issue #196, residual of the
+2026-12-04 marketplace findings class). Anchoring the *executed* file to the
+reviewed source closes it: the checked bytes are the executed bytes, and the
+anchor can only change through a reviewed commit or a root-owned package
+update. The first install on a system without any previous root moment keeps
+the direct-pkexec fallback — a deliberate, documented residual, bounded by the
+rule that pkexec is only ever raised by an explicit user action (ADR-019's
+amendment), because no root-owned trust data can exist before the first root
+moment by construction.
+
+**Consequences:** A plugin upgrade now requires the running system's anchored
+digest to cover the plugin's installer version; the bootstrap says so (exit
+124) and points at the re-anchor paths (update the system package, or run the
+manual installer once from the updated tree) instead of silently widening the
+window. `scripts/verify-release-metadata.sh` fails the release gate when the
+version being released does not anchor the current `scripts/install.sh`, so
+the re-anchor case cannot appear silently in a shipped release.

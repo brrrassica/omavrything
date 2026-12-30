@@ -1,0 +1,15 @@
+# Pinned SHA-256 digests of scripts/install.sh, keyed by release version.
+#
+# This is the trust anchor for the privileged-install launcher (issue #196):
+# the root-owned launcher (installed at /usr/lib/omavrything/privileged-install
+# by the AUR package or a manual 'sudo scripts/install.sh') refuses to run an
+# installer whose digest is not anchored here for its version (exit 124), and
+# refuses a digest mismatch (exit 125). Like scripts/daemon-checksums.txt,
+# this file lives in the reviewed source and is merged append-only: one line
+# per release, never rewritten, so an anchored installer cannot be swapped for
+# an unreviewed one without a reviewed commit.
+#
+# Format: <sha256>  install.sh-<version>
+# Add the new version's line when preparing a release; verify with
+# scripts/verify-release-metadata.sh.
+719d95ec3ac6f8d8340775cce7a9efa1285470ef4c3021da9710033c2d49029d  install.sh-0.3.1

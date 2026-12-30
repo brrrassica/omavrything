@@ -193,6 +193,12 @@ install -m755 scripts/run-daemon.sh "$stage/scripts/run-daemon.sh"
 install -m755 scripts/restart-all.sh "$stage/scripts/restart-all.sh"
 install -m755 scripts/doctor.sh "$stage/scripts/doctor.sh"
 install -m755 scripts/benchmark.sh "$stage/scripts/benchmark.sh"
+# The #196 privileged-install launcher and its installer digest pin: shipped
+# so a manual archive install (sudo scripts/install.sh) arms the root-owned
+# launcher for the next plugin-driven flow, and so the launcher ships wherever
+# install.sh does.
+install -m755 scripts/privileged-install "$stage/scripts/privileged-install"
+install -m644 scripts/installer-digests.txt "$stage/scripts/installer-digests.txt"
 
 # Documentation and license.
 install -m644 README.md "$stage/README.md"
