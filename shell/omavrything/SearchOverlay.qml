@@ -33,6 +33,11 @@ Item {
   property bool cursorActive: false
   property var results: []
   property bool daemonAvailable: false
+  // Set when the daemon answered a search with an error response (it refused
+  // the request) — shown in the empty state instead of a misleading
+  // "No matches"; cleared on the next sent query.
+  property string searchError: ""
+  property int reloadAttempts: 0
   // True while the daemon is mapping an evicted index; the empty state shows a
   // "reloading" message and the query is retried.
   property bool indexLoading: false
@@ -83,10 +88,18 @@ Item {
   readonly property string pluginVersion: (root.manifest && root.manifest.version)
     ? String(root.manifest.version) : ""
   property string daemonVersion: ""
+  readonly property bool versionMismatch: {
+    var p = root.pluginVersion
+    var d = root.daemonVersion
+    return p !== "" && d !== "" && p !== d
+  }
   readonly property string versionLabel: {
     var plugin = root.pluginVersion !== "" ? "v" + root.pluginVersion : "unknown"
     var daemon = root.daemonVersion !== "" ? "v" + root.daemonVersion : "unavailable"
+    // A drift renders identically to a matched pair otherwise — the project's
+    // own doctor treats plugin/daemon version drift as an error; say so.
     return "Plugin " + plugin + "  ·  Daemon " + daemon
+      + (root.versionMismatch ? "  (version mismatch)" : "")
   }
 
   // Detected block volumes and their indexing status, shown at the bottom of
@@ -192,6 +205,7 @@ Item {
     root.cursorActive = false
     root.noMatch = false
     root.results = []
+    root.searchError = ""
     root.pendingQuerySeqs = []
     displayModel.clear()
     root.writeQuery("")
@@ -216,6 +230,12 @@ Item {
     root.pendingQuerySeqs = []
     root.opened = false
     root.probeRecoveryLeft = 0
+    // Mirror dismiss() (the host can hide the overlay via close() — hideAll,
+    // plugin toggle): settingsOpen drives volumesTimer, so leaving it true
+    // behind a hidden window spawns `omavry volumes --json` every 2 s
+    // indefinitely.
+    root.settingsOpen = false
+    root.indexLoading = false
     // Mirror dismiss(): the bar widget keeps showing the last query text
     // otherwise, because the shell can close the overlay without going
     // through dismiss().
@@ -235,6 +255,7 @@ Item {
     root.opened = false
     root.settingsOpen = false
     root.probeRecoveryLeft = 0
+    root.indexLoading = false
     root.writeQuery("")
     if (root.shell && typeof root.shell.hide === "function")
       root.shell.hide((root.manifest && root.manifest.id) || "omavrything")
@@ -320,7 +341,11 @@ Item {
     // rather than injecting them into the search line.
     s = s.replace(/[\x00-\x1F\x7F]/g, "")
     if (s === "") return
-    root.filterText += s
+    // Cap the query below the daemon's 64 KiB request-line limit: a bigger
+    // paste would get the connection dropped and misreported as "Search
+    // daemon unavailable". One paste adds at most 8 KiB, so trimming to the
+    // cap keeps the head of the query stable.
+    root.filterText = (root.filterText + s).substring(0, 60000)
     root.selectedIndex = 0
     root.writeQuery(root.filterText)
     root.rebuild()
@@ -360,8 +385,11 @@ Item {
     // in-flight response would otherwise be applied after the newer request
     // was made but before it started. The in-flight epoch is captured at
     // actual start (onStarted), which is what makes the comparison real.
+    // The FailedToStart guards reset per request (see runDaemonSetup).
     root.configGetEpoch += 1
+    configGetProc.startedOk = false
     configGetProc.running = true
+    daemonVersionProc.startedOk = false
     daemonVersionProc.running = true
     root.refreshVolumes()
   }
@@ -375,6 +403,7 @@ Item {
     if (!root.settingsOpen) return
     // Epoch guard: see openSettings().
     root.volumesGetEpoch += 1
+    volumesGetProc.startedOk = false
     volumesGetProc.running = true
   }
 
@@ -391,6 +420,7 @@ Item {
     if (root.volumesBusy) return
     root.volumesBusy = true
     root.volumesError = ""
+    volumeMountProc.startedOk = false
     volumeMountProc.command = [root.configCommand, "mount-volume", device]
     volumeMountProc.running = true
   }
@@ -400,6 +430,7 @@ Item {
     if (root.volumesBusy) return
     root.volumesBusy = true
     root.volumesError = ""
+    volumeUnmountProc.startedOk = false
     volumeUnmountProc.command = [root.configCommand, "unmount-volume", device]
     volumeUnmountProc.running = true
   }
@@ -477,10 +508,10 @@ Item {
     queryFileView.setText(text)
   }
 
-  // Schedule a search. Rapid keystrokes restart the debounce timer so a burst of
-  // typing issues one request instead of one per character; without this, a slow
-  // daemon falls behind and the UI lags by seconds.
+  // Rebuild is user-driven (keystroke, open): give the reload-retry chain a
+  // fresh budget on each deliberate action.
   function rebuild() {
+    root.reloadAttempts = 0
     searchDebounce.restart()
   }
 
@@ -491,9 +522,11 @@ Item {
       root.pendingQuerySeqs = []
       root.noMatch = false
       root.results = []
+      root.indexLoading = false
       displayModel.clear()
       return
     }
+    root.searchError = ""
     root.querySeq += 1
     root.pendingQuerySeqs.push(root.querySeq)
     var request = JSON.stringify({ q: root.filterText, limit: root.maxResults })
@@ -508,6 +541,16 @@ Item {
     try { response = JSON.parse(line) } catch (e) { return }
     if (!response || !Array.isArray(response.results)) return
 
+    // An error response is not "no matches": the daemon refused the request
+    // (e.g. an oversized line). Show the reason instead of a misleading cue.
+    if (typeof response.error === "string" && response.error !== "") {
+      root.searchError = response.error
+      root.indexLoading = false
+      root.results = []
+      displayModel.clear()
+      return
+    }
+
     // The daemon evicts the index when idle; a query while evicted returns
     // `state: "loading"` and starts the load. Retry shortly so the next
     // response carries results.
@@ -515,9 +558,11 @@ Item {
     if (root.indexLoading) {
       root.results = []
       displayModel.clear()
+      root.reloadAttempts += 1
       reloadRetry.restart()
       return
     }
+    root.reloadAttempts = 0
 
     // Bound the page. The daemon is trusted, but a spoofed socket or a
     // compromised daemon must not be able to make the shared shell allocate an
@@ -671,12 +716,15 @@ Item {
 
   // Retries a query while the daemon is reloading an evicted index. The daemon
   // materializes the owned index in the background (~1-2 s at 1.38 M records),
-  // so the retry is spaced to avoid a burst of requests while it runs.
+  // so the retry is spaced to avoid a burst of requests while it runs. The
+  // chain is bounded (reloadAttempts in handleResponse): a cold NTFS scan "can
+  // take minutes" — spinning a 500 ms retry forever behind the user's back is
+  // not the answer; the budget stops it and the next keystroke restarts it.
   Timer {
     id: reloadRetry
     interval: 500
     repeat: false
-    onTriggered: root.sendQuery()
+    onTriggered: if (root.reloadAttempts < 24) root.sendQuery()
   }
 
   // Probe which daemon socket exists before the Socket binds to a path. Runs
@@ -978,9 +1026,14 @@ Item {
       waitForEnd: true
       onStreamFinished: root.applyConfig(text)
     }
+    stderr: StdioCollector { id: configGetStderr; waitForEnd: true }
     onExited: function(exitCode) {
       if (exitCode !== 0 && root.configInFlight === root.configGetEpoch) {
-        root.settingsError = "Daemon unavailable"
+        // Surface the CLI's own stderr (polkit denial, daemon error) instead
+        // of flattening every failure into "Daemon unavailable" — the
+        // set-side procs in this file already do.
+        var err = String(configGetStderr.text || "").trim()
+        root.settingsError = err !== "" ? err : "Daemon unavailable"
       }
     }
   }
@@ -990,11 +1043,22 @@ Item {
   Process {
     id: daemonVersionProc
     command: [root.configCommand, "status", "--json"]
+    // FailedToStart emits no `exited`: without the unwedge the footer would
+    // show a stale daemon version from a previous session.
+    property bool startedOk: false
+    onStarted: startedOk = true
+    onRunningChanged: {
+      if (!running && !startedOk) {
+        startedOk = false
+        root.daemonVersion = ""
+      }
+    }
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: root.applyDaemonVersion(text)
     }
     onExited: function(exitCode) {
+      startedOk = false
       if (exitCode !== 0) root.daemonVersion = ""
     }
   }
@@ -1048,9 +1112,11 @@ Item {
       waitForEnd: true
       onStreamFinished: root.applyVolumes(text)
     }
+    stderr: StdioCollector { id: volumesGetStderr; waitForEnd: true }
     onExited: function(exitCode) {
       if (exitCode !== 0 && root.volumesInFlight === root.volumesGetEpoch) {
-        root.volumesError = "Could not read volumes"
+        var err = String(volumesGetStderr.text || "").trim()
+        root.volumesError = err !== "" ? err : "Could not read volumes"
       }
     }
   }
@@ -1062,7 +1128,21 @@ Item {
     id: volumeMountProc
     stdout: StdioCollector { waitForEnd: true }
     stderr: StdioCollector { id: volumeMountStderr; waitForEnd: true }
+    // FailedToStart (omavry missing) emits no `exited`: without the
+    // startedOk unwedge one failed spawn wedges volumesBusy at true and
+    // every mount/unmount button renders inert with no explanation, across
+    // settings reopens.
+    property bool startedOk: false
+    onStarted: startedOk = true
+    onRunningChanged: {
+      if (!running && !startedOk && root.volumesBusy) {
+        startedOk = false
+        root.volumesBusy = false
+        root.volumesError = "omavry could not be started"
+      }
+    }
     onExited: function(exitCode) {
+      startedOk = false
       root.volumesBusy = false
       if (exitCode !== 0) {
         var err = String(volumeMountStderr.text || "").trim()
@@ -1076,7 +1156,18 @@ Item {
     id: volumeUnmountProc
     stdout: StdioCollector { waitForEnd: true }
     stderr: StdioCollector { id: volumeUnmountStderr; waitForEnd: true }
+    // Same FailedToStart unwedge as the mount proc.
+    property bool startedOk: false
+    onStarted: startedOk = true
+    onRunningChanged: {
+      if (!running && !startedOk && root.volumesBusy) {
+        startedOk = false
+        root.volumesBusy = false
+        root.volumesError = "omavry could not be started"
+      }
+    }
     onExited: function(exitCode) {
+      startedOk = false
       root.volumesBusy = false
       if (exitCode !== 0) {
         var err = String(volumeUnmountStderr.text || "").trim()
@@ -1313,7 +1404,15 @@ Item {
               }
 
               Keys.onPressed: function(event) {
-                if (event.key === Qt.Key_Escape) { root.dismiss(); event.accepted = true }
+                if (event.key === Qt.Key_Escape) {
+                  // Esc backs out ONE level: settings first, then the
+                  // overlay. Escaping from inside the settings panel used to
+                  // dismiss the entire overlay, discarding in-flight settings
+                  // work mid-interaction (closeSettings was keyboard-
+                  // unreachable; the ✕ was the only way out).
+                  if (root.settingsOpen) root.closeSettings(); else root.dismiss()
+                  event.accepted = true
+                }
                 else if (event.key === Qt.Key_Up) { root.select(-1); event.accepted = true }
                 else if (event.key === Qt.Key_Down) { root.select(1); event.accepted = true }
                 else if (event.key === Qt.Key_PageUp) { root.select(-10); event.accepted = true }
@@ -1533,9 +1632,11 @@ Item {
             visible: root.results.length === 0 && !root.settingsOpen
             text: !root.daemonAvailable
               ? "Search daemon unavailable"
-              : (root.indexLoading
+              : (root.searchError !== ""
+                 ? root.searchError
+                 : (root.indexLoading
                  ? "Reloading index…"
-                 : (root.filterText ? "No matches for “" + root.filterText + "”" : "Type to search files"))
+                 : (root.filterText ? "No matches for “" + root.filterText + "”" : "Type to search files")))
             // Echoes the user's query; render as plain text so a query that
             // looks like rich text is never parsed by the rich-text engine.
             textFormat: Text.PlainText
@@ -2128,7 +2229,7 @@ Item {
             visible: root.settingsOpen
             text: root.versionLabel
             textFormat: Text.PlainText
-            color: root.foreground
+            color: root.versionMismatch ? Color.accent : root.foreground
             opacity: 0.5
             font.family: root.fontFamily
             font.pixelSize: Style.font.bodySmall

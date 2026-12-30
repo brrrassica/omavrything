@@ -105,6 +105,7 @@ Item {
 
     // Retry the system-daemon setup (e.g. after dismissing the polkit prompt).
     function setup(): string {
+      if (root.bootstrapRunning) return "busy"
       root.retrySetup()
       return "ok"
     }
