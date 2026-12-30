@@ -65,6 +65,17 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// in a blocking `write`, holding one of the limited client slots and denying
 /// socket search to other users.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How often an established connection re-runs `peer_allowed` (issue #200).
+///
+/// Authorization is decided at accept; `SO_PEERCRED` is connect-time, so a
+/// user revoked from the `omavrything` group (or whose socket ACL was
+/// cleared) would keep search access for as long as their established
+/// connection lives — the 30 s timeouts only fire on inactivity. Each
+/// connection re-checks at most this often: the NSS lookups (`getpwuid_r`,
+/// `getgrouplist`) cost milliseconds and a client bursts requests per
+/// keystroke, so a per-request check would pay them for no exposure gain.
+/// `peer_allowed` short-circuits root and the daemon's own uid without NSS.
+const REAUTHZ_INTERVAL: Duration = Duration::from_secs(5);
 /// How long the watcher blocks waiting for events before checking pending moves.
 const WATCH_POLL: Duration = Duration::from_millis(500);
 // Minimum spacing between overflow-triggered full rescans: a rescan walk
@@ -294,8 +305,10 @@ fn main() {
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
-                match peer::peer_cred(&stream) {
-                    Some(cred) if peer::peer_allowed(&cred, allowed_gid) => {}
+                // The allowed peer's credentials are kept: `serve` re-checks
+                // authorization on a timer (issue #200).
+                let cred = match peer::peer_cred(&stream) {
+                    Some(cred) if peer::peer_allowed(&cred, allowed_gid) => cred,
                     Some(cred) => {
                         warn!(
                             uid = cred.uid,
@@ -311,7 +324,7 @@ fn main() {
                         drop(stream);
                         continue;
                     }
-                }
+                };
                 if active.load(Ordering::Relaxed) >= MAX_CONNECTIONS {
                     warn!("connection limit reached; dropping client");
                     drop(stream);
@@ -337,7 +350,7 @@ fn main() {
                         // job-runner defence (`contain_panic`) so one bad
                         // request never kills the connection thread at all.
                         let _guard = SlotGuard { active: &active };
-                        let _ = contain_panic(|| serve(stream, index, profile));
+                        let _ = contain_panic(|| serve(stream, index, profile, cred, allowed_gid));
                     }) {
                     Ok(_join) => {}
                     Err(err) => {
@@ -1578,7 +1591,13 @@ fn install_shutdown_handler(
 ///
 /// When `profile` is set, each search logs a stage-by-stage timing breakdown to
 /// stderr (see `OMAVRYTHING_PROFILE`).
-fn serve(stream: UnixStream, index: Arc<IndexManager>, profile: bool) {
+fn serve(
+    stream: UnixStream,
+    index: Arc<IndexManager>,
+    profile: bool,
+    cred: peer::PeerCred,
+    allowed_gid: Option<libc::gid_t>,
+) {
     let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
     // The write timeout applies to the socket itself, so it also covers the
     // `try_clone`d read half; a stalled reader cannot wedge the reply write.
@@ -1589,6 +1608,9 @@ fn serve(stream: UnixStream, index: Arc<IndexManager>, profile: bool) {
     };
     let mut writer = stream;
     let mut reader = BufReader::new(read_half);
+    // The accept loop already authorized this peer; `last_authz` starts there
+    // so a burst of requests right after connect pays no re-check.
+    let mut last_authz = Instant::now();
 
     loop {
         let line = match read_line_bounded(
@@ -1602,6 +1624,29 @@ fn serve(stream: UnixStream, index: Arc<IndexManager>, profile: bool) {
         };
         if line.trim().is_empty() {
             continue;
+        }
+
+        // Issue #200: re-evaluate group/ACL authorization on a timer, not
+        // once per connection. A peer revoked while connected is answered
+        // with an error and dropped instead of being served by momentum; a
+        // peer still allowed keeps serving. Root and the daemon's own uid
+        // short-circuit in `peer_allowed`, so the common dedicated-service
+        // case pays no NSS cost here.
+        if last_authz.elapsed() >= REAUTHZ_INTERVAL {
+            last_authz = Instant::now();
+            if !peer::peer_allowed(&cred, allowed_gid) {
+                warn!(
+                    uid = cred.uid,
+                    gid = cred.gid,
+                    pid = cred.pid,
+                    "revoking established connection: peer no longer authorized"
+                );
+                let _ = write_response(
+                    &mut writer,
+                    &Response::error("peer authorization revoked; reconnect"),
+                );
+                break;
+            }
         }
 
         let request = match parse_request(line.as_bytes()) {
