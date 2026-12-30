@@ -70,19 +70,22 @@ impl SocketClient {
         // spoofed socket or a compromised daemon" — but this client still
         // allocated the whole line with unbounded `read_line`. A hostile
         // peer (or a wedged daemon spewing newline-free bytes) could stream
-        // forever and OOM the CLI. Cap it at the protocol's line limit and
-        // treat overflow as a protocol error.
+        // forever and OOM the CLI. Cap the response at MAX_RESPONSE_BYTES and
+        // treat overflow as a protocol error. (Responses are the daemon's own
+        // output — unbounded server-side; this is client-side OOM hardening,
+        // not a protocol limit, so it must NOT reuse the request-line cap: a
+        // legitimate 200-result page of long paths can exceed 64 KiB.)
         let mut response_line = String::new();
         {
             use std::io::{BufRead as _, Read as _};
-            let mut limited =
-                (&mut self.reader).take((omavrything_core::protocol::MAX_LINE_BYTES as u64) + 1);
+            let mut limited = (&mut self.reader)
+                .take((omavrything_core::protocol::MAX_RESPONSE_BYTES as u64) + 1);
             limited.read_line(&mut response_line)?;
         }
         if !response_line.ends_with('\n') {
             // No newline within the cap. An empty read is a clean close
             // before any answer (daemon down mid-accept, wrong socket peer);
-            // a partial line is either over MAX_LINE_BYTES or truncated.
+            // a partial line is either over MAX_RESPONSE_BYTES or truncated.
             // Either way the response is not a protocol answer, but the
             // empty case should not advertise a size limit it never hit.
             if response_line.is_empty() {
@@ -92,7 +95,7 @@ impl SocketClient {
             }
             return Err(std::io::Error::other(format!(
                 "the daemon's response is not a complete line (limit {} bytes)",
-                omavrything_core::protocol::MAX_LINE_BYTES
+                omavrything_core::protocol::MAX_RESPONSE_BYTES
             )));
         }
         serde_json::from_str(&response_line).map_err(std::io::Error::other)
@@ -270,7 +273,7 @@ mod tests {
 
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let junk = vec![b'x'; omavrything_core::protocol::MAX_LINE_BYTES + 64];
+            let junk = vec![b'x'; omavrything_core::protocol::MAX_RESPONSE_BYTES + 64];
             let _ = stream.write_all(&junk);
             // Hold the connection open long enough for the client to hit the
             // cap while reading (its read timeout is 30 s; this finishes
@@ -353,6 +356,52 @@ mod tests {
             !text.contains("not a complete line"),
             "the empty-EOF error must not claim a size limit: {err}"
         );
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_response_over_the_old_request_cap_but_under_the_response_cap_parses() {
+        // The client's response bound once reused the REQUEST-line limit
+        // (64 KiB), but the daemon does not bound responses: a legitimate
+        // page of long paths crossed it and a working search started failing
+        // with "not a complete line". A ~100 KiB response must parse.
+        let dir =
+            std::env::temp_dir().join(format!("omavrything-client-big-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let request: Request = serde_json::from_str(&line).unwrap();
+            assert_eq!(request.q, "report");
+            let long_path = format!("/{}", "d/".repeat(40_000));
+            assert!(long_path.len() > omavrything_core::protocol::MAX_LINE_BYTES);
+            let response = Response {
+                results: vec![ResultItem {
+                    name: "deep.txt".into(),
+                    path: long_path,
+                    size: 5,
+                    mtime: 0,
+                    is_dir: false,
+                }],
+                total: 1,
+                took_ms: 1,
+                error: None,
+                state: None,
+            };
+            writeln!(stream, "{}", serde_json::to_string(&response).unwrap()).unwrap();
+        });
+
+        let mut client = SocketClient::connect(&path).unwrap();
+        let response = client.search("report", 10, 0).unwrap();
+        assert_eq!(response.total, 1);
+        assert!(response.results[0].path.len() > omavrything_core::protocol::MAX_LINE_BYTES);
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
