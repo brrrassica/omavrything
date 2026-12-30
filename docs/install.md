@@ -32,8 +32,13 @@ user-writable plugin tree *after* the polkit dialog is accepted, so a
 user-level process could in principle swap the installer bytes in that window.
 The exposure is bounded — the installer runs only on your explicit click, and
 the binaries it installs are digest-verified against the reviewed source — but
-the structural fix (a root-owned helper anchored outside the plugin tree) is
-tracked in issue #196 for a future cycle.
+two limits of that verification are worth knowing. On a FIRST install (no
+root-owned pin file recorded yet) the digests come from the same user-writable
+tree, so a process that can edit it can also append a pin for its own binary;
+and on every install the upgrade anchor only detects pins whose *name* is
+still present with a *changed* digest — it cannot know a digest it never
+recorded. The structural fix (a root-owned helper anchored outside the plugin
+tree) is tracked in issue #196 for a future cycle.
 
 The bootstrap compares the installed daemon's `--version` with the plugin
 manifest. After a plugin update it re-runs the installer for the new version
