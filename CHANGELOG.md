@@ -4,6 +4,65 @@ Notable changes to `omavrything`. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] — 2026-12-30
+
+### Fixed
+
+The first full self-audit cycle (three passes: component review, diff/security
+review, and a dedicated D-Bus/cross-system/authorization pass) — 24 commits of
+hardening, no behavior or protocol changes.
+
+- **Installer trust path** (#196-class): `install.sh`'s upgrade anchor no
+  longer refuses every archive-to-archive upgrade (the filtered embedded pin
+  file carries only the current release's entries; an absent name is normal
+  rotation, a changed digest still dies); the installer's documented flow and
+  its first-install residual risk (including the append-a-new-pin route) are
+  now in `docs/install.md`.
+- **Packaging gate**: `verify-release-pin.sh`'s inverse check (a zip built but
+  never pinned) now actually fails the gate; `restart-all.sh`'s staged-swap
+  refresh no longer aborts on every run (missing `mkdir`); `bootstrap.sh`
+  logs "reinstalling (--force)" instead of "differs" on the documented update
+  path.
+- **Shell plugin**: the version footer no longer permanently read "Daemon
+  unavailable" while the daemon was up (`exited` fires before
+  `runningChanged`; the fix stops `daemonVersionProc` from wiping a successful
+  fetch — version-drift detection works again); crash-revive probing now
+  outlasts systemd's `RestartSec=5s` window (~21 s chain); the reconnect
+  bounce no longer resurrects a just-dismissed overlay and refocuses the
+  input; pasted queries are clamped by their **wire** size (JSON escapes +
+  UTF-8), so a large CJK/JSON paste can no longer get the connection dropped
+  and misreported as "daemon unavailable"; stale spawn banners clear on
+  success; retry-budget exhaustion says "type to retry".
+- **Daemon concurrency**: the scheduler's targeted rescan of unwatched
+  subtrees walks OUTSIDE the index write lock (plan/apply split) — it used to
+  stall every search for the whole traversal and could lose the shutdown
+  snapshot to `TimeoutStopSec`; the scan-generation/scanning-flag protocol is
+  atomic under one mutex (no stranded `scanning=true`); rescan applies
+  re-check supersession under the index lock, so a stale plan can never
+  tombstone a newer scan's entries.
+- **Protocol/client**: the client's response bound is its own 4 MiB (was the
+  64 KiB request-line cap, which a legitimate page of long paths crossed);
+  an empty response (clean EOF) gets its own truthful error; `omavry rescan
+  --root=` / `--root ""` are usage errors instead of a silent full rescan;
+  every CLI stderr write is EPIPE-guarded.
+- **D-Bus**: `GetConfig`/`ListRoots` are now permitted to root at the bus
+  layer (the policy only allowed the group, so `sudo omavry config get` died
+  with AccessDenied while the code and docs both accepted root);
+  `Introspectable`/`Peer` are allowed (busctl introspect works); a failed
+  excludes-reconcile rescan is logged instead of dropped; two sync file reads
+  in async methods moved under `spawn_blocking`.
+- **Authorization hardening**: the no-group dev fallback socket is 0600
+  (owner-only) instead of 0660 to the invoker's primary group; device strings
+  reach `blkid` behind `--`; `ExecStopPost` sweeps from the kernel mount
+  table (`findmnt`) instead of glob-expanding a service-account-writable
+  directory as root.
+- **Watcher**: failed watches stay truthful on non-ENOSPC errors; the poll
+  loop retries `EINTR` instead of ending the watch thread.
+- **Docs**: the install flow is explicit-action-only everywhere (no
+  self-provisioning claims); update and removal paths documented end-to-end
+  (marketplace users included); socket-access/ACL and log-precedence
+  corrections; the site's nav gained the benchmarks and arm64-ci pages.
+
 ## [0.3.0] — 2026-12-29
 
 ### Added

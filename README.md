@@ -18,7 +18,7 @@ filesystems — directory traversal + inotify for Linux filesystems
 not auto-indexed, and removable media is indexed only through the NTFS/MFT
 path.
 
-> **Status:** v0.3.0. See [`docs/`](docs/) and the
+> **Status:** v0.3.1. See [`docs/`](docs/) and the
 > [changelog](CHANGELOG.md).
 
 ## Install
