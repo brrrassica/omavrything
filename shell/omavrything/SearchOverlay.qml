@@ -335,6 +335,45 @@ Item {
     pasteProc.running = true
   }
 
+  // UTF-8 byte length of str. The daemon's request-line limit counts BYTES,
+  // and what goes on the wire is JSON.stringify of the request: JSON escapes
+  // ("\" → \", a lone surrogate → \uXXXX) and non-ASCII characters in their
+  // UTF-8 form. String.length counts UTF-16 code units, which undercounts
+  // every CJK/astral character — capping by it would still let a paste of
+  // CJK text exceed the 64 KiB line limit and get the connection dropped.
+  function utf8WireLen(str) {
+    let bytes = 0
+    for (let i = 0; i < str.length; i++) {
+      const c = str.charCodeAt(i)
+      if (c < 0x80) bytes += 1
+      else if (c < 0x800) bytes += 2
+      else if (c >= 0xD800 && c <= 0xDBFF) {
+        const d = i + 1 < str.length ? str.charCodeAt(i + 1) : 0
+        if (d >= 0xDC00 && d <= 0xDFFF) { bytes += 4; i += 1 } // astral char
+        else bytes += 6                                        // \uXXXX escape
+      }
+      else bytes += 3
+    }
+    return bytes
+  }
+
+  // Longest prefix of q whose JSON-escaped UTF-8 form fits `budget` bytes
+  // (byte length is monotonic in prefix length, so a binary search lands on
+  // the exact boundary; ~16 probes of a bounded string per paste).
+  function clampQueryToWireBudget(q, budget) {
+    if (utf8WireLen(JSON.stringify(q)) <= budget) return q
+    let lo = 0, hi = q.length, best = 0
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1
+      if (utf8WireLen(JSON.stringify(q.substring(0, mid))) <= budget) {
+        best = mid; lo = mid + 1
+      } else {
+        hi = mid - 1
+      }
+    }
+    return q.substring(0, best)
+  }
+
   function applyPastedText(raw) {
     var s = String(raw || "")
     // The query is single-line; drop control characters (newlines included)
@@ -342,10 +381,12 @@ Item {
     s = s.replace(/[\x00-\x1F\x7F]/g, "")
     if (s === "") return
     // Cap the query below the daemon's 64 KiB request-line limit: a bigger
-    // paste would get the connection dropped and misreported as "Search
-    // daemon unavailable". One paste adds at most 8 KiB, so trimming to the
-    // cap keeps the head of the query stable.
-    root.filterText = (root.filterText + s).substring(0, 60000)
+    // request would get the connection dropped and misreported as "Search
+    // daemon unavailable". The budget is on the ESCAPED UTF-8 request (see
+    // utf8WireLen), 60000 bytes leaves ~5 KiB for the rest of the envelope;
+    // trimming to the budget keeps the head of the query stable. One paste
+    // adds at most 8 KiB, so the budget is rarely hit by real input.
+    root.filterText = clampQueryToWireBudget(root.filterText + s, 60000)
     root.selectedIndex = 0
     root.writeQuery(root.filterText)
     root.rebuild()
@@ -412,6 +453,9 @@ Item {
     var parsed
     try { parsed = JSON.parse(text) } catch (e) { root.volumesError = "Could not read volumes"; return }
     if (!Array.isArray(parsed)) { root.volumesError = "Could not read volumes"; return }
+    // Same stale-spawn-error clear as applyConfig (success answers louder
+    // than an older run's failed guard).
+    root.volumesError = ""
     root.volumes = parsed
   }
 
@@ -441,6 +485,11 @@ Item {
     var parsed
     try { parsed = JSON.parse(text) } catch (e) { root.settingsError = "Could not read settings"; return }
     if (!parsed || typeof parsed !== "object") return
+    // A successful read also clears a stale spawn error: a second
+    // openSettings() re-arms startedOk while the first spawn is still in
+    // flight, and that first run's FailedToStart guard would otherwise pin
+    // the banner even though this fresh run just answered.
+    root.settingsError = ""
     root.settings = parsed
     var opacity = Number(parsed.background_opacity)
     if (!isNaN(opacity) && opacity > 0) root.backgroundOpacity = opacity
@@ -1058,7 +1107,11 @@ Item {
       onStreamFinished: root.applyDaemonVersion(text)
     }
     onExited: function(exitCode) {
-      startedOk = false
+      // Do NOT reset startedOk here: `exited` fires before `runningChanged`,
+      // so a reset would re-arm the FailedToStart guard for this very run and
+      // the guard would then wipe the version a successful fetch just set
+      // (drift detection died with it). The reset for the NEXT request
+      // happens onStarted-adjacent at the spawn site (line ~433).
       if (exitCode !== 0) root.daemonVersion = ""
     }
   }
@@ -1635,7 +1688,11 @@ Item {
               : (root.searchError !== ""
                  ? root.searchError
                  : (root.indexLoading
-                 ? "Reloading index…"
+                 ? (root.reloadAttempts >= 24
+                    // Budget spent (see reloadRetry): keep going only when
+                    // the user acts, instead of an eternal "Reloading…".
+                    ? "Still reloading — type to retry"
+                    : "Reloading index…")
                  : (root.filterText ? "No matches for “" + root.filterText + "”" : "Type to search files")))
             // Echoes the user's query; render as plain text so a query that
             // looks like rich text is never parsed by the rich-text engine.
