@@ -240,8 +240,10 @@ jobs:
             exit 1
           fi
           # The tagger's dereferenced commit must be an ancestor of, or equal to,
-          # the checked-out commit that is about to be built (still meaningful
-          # for push-triggered runs, where HEAD is the branch tip, not the tag).
+          # the checked-out commit that is about to be built. Vacuous in both
+          # trigger modes (a dispatch checkout is `ref: <tag>`, and a tag push
+          # checks out the tag's own target), but harmless — the EXPECTED_COMMIT
+          # comparison above is the check that actually bites.
           if ! git merge-base --is-ancestor "$tagged" HEAD; then
             echo "error: ${tag} points at ${tagged}, which is not an ancestor of the" >&2
             echo "       checked-out commit $(git rev-parse HEAD)" >&2
