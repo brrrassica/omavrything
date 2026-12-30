@@ -30,9 +30,10 @@ Do you hate doing file management and consider instant file searching indispensa
 
 Omavrything brings it back. The UI lives in the `omarchy-shell` as a persistent
 search bar; typing opens a centered, adjustable-transparency scratchpad with a results
-table. A root system daemon (`omavrythingd`) keeps an in-memory index of all
-mounted filesystems — using directory traversal plus `inotify` for Linux
-filesystems (btrfs/ext4/xfs/f2fs) and the MFT for NTFS partitions.
+table. A root system daemon (`omavrythingd`) keeps an in-memory index of your local
+filesystems — directory traversal plus `inotify` for Linux filesystems
+(btrfs/ext4/xfs/f2fs) and the MFT for NTFS partitions (network filesystems are
+not auto-indexed).
 
 The UX is openly inspired by [Voidtools' Everything](https://www.voidtools.com/).
 
@@ -40,7 +41,7 @@ The UX is openly inspired by [Voidtools' Everything](https://www.voidtools.com/)
 
 <div class="grid">
 <div class="card"><span class="ico">⚡</span><h3>Instant results</h3><p>Queries are answered from an in-memory index — no directory walking at search time, so results land as fast as you can type.</p></div>
-<div class="card"><span class="ico">💽</span><h3>Whole-disk by default</h3><p>Every mounted filesystem is indexed. Linux filesystems are walked directly; NTFS partitions are read straight from the MFT on the block device.</p></div>
+<div class="card"><span class="ico">💽</span><h3>Whole-disk by default</h3><p>Local filesystems are indexed. Linux filesystems are walked directly; NTFS partitions are read straight from the MFT on the block device.</p></div>
 <div class="card"><span class="ico">🔄</span><h3>Live index</h3><p><code>inotify</code> follows changes on Linux filesystems, so the index keeps up with files being created, moved and deleted under it.</p></div>
 <div class="card"><span class="ico">🪟</span><h3>Native to Omarchy</h3><p>A Quickshell bar widget plus a centred overlay, wired to your Hyprland hotkey. It is a plugin, not a separate app you alt-tab to.</p></div>
 <div class="card"><span class="ico">🔒</span><h3>Least privilege</h3><p>The daemon runs as a dedicated <code>omavrything</code> user holding only the minimal capability set it needs — not full root.</p></div>

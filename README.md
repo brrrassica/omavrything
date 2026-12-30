@@ -12,9 +12,11 @@ UX "inspired" by [Voidtools Everything](https://www.voidtools.com/).
 
 The UI lives in the `omarchy-shell` (Quickshell/Qt) as a persistent search bar;
 typing opens a centered, high-transparency scratchpad with a results table. A root
-system daemon (`omavrythingd`) keeps an in-memory index of all mounted
-filesystems — using directory traversal + inotify for Linux filesystems
-(btrfs/ext4/xfs/f2fs) and the MFT for NTFS partitions.
+system daemon (`omavrythingd`) keeps an in-memory index of your local
+filesystems — directory traversal + inotify for Linux filesystems
+(btrfs/ext4/xfs/f2fs) and the MFT for NTFS partitions. Network filesystems are
+not auto-indexed, and removable media is indexed only through the NTFS/MFT
+path.
 
 > **Status:** v0.3.0. See [`docs/`](docs/) and the
 > [changelog](CHANGELOG.md).
@@ -67,6 +69,11 @@ cd omavrything-*
 sudo ./scripts/install.sh
 ```
 
+Each release also publishes a `.sha256` asset next to the zip for manual
+verification (`sha256sum -c omavrything-*.zip.sha256`). The installer verifies
+the binaries against the digests pinned in the reviewed source regardless — the
+published `.sha256` is a convenience, not the trust anchor.
+
 Or from a source checkout:
 
 ```sh
@@ -111,9 +118,10 @@ See [`docs/install.md`](docs/install.md) for the full setup, including the D-Bus
 
 The daemon (`omavrythingd`) is a system service but does not run as full root: it
 runs as the dedicated `omavrything` user with only the minimal capabilities it
-needs (raw-device read, and a read-only NTFS mount when the kernel driver cannot
-read the MFT directly). It indexes mounted filesystems by traversal + inotify and
-reads NTFS partitions from the MFT on the block device.
+needs (raw-device read, and a read-only NTFS mount as a desktop-visible fallback
+when udisks2 cannot mount it — the MFT read itself never needs a mount). It
+indexes mounted filesystems by traversal + inotify and reads NTFS partitions
+from the MFT on the block device.
 
 **Nothing is sent anywhere.** The UI talks to the daemon over a local Unix socket
 (`/run/omavrything/omavrything.sock` for the system service, or
@@ -156,6 +164,24 @@ Rendered at **<https://omavrything.alatcerdas.tech>** (mirror:
 - [`docs/e2e-checklist.md`](docs/e2e-checklist.md) — manual release checklist.
 - [`docs/troubleshooting.md`](docs/troubleshooting.md) — common issues (socket, inotify, NTFS).
 
+## Update
+
+Update the plugin and then bring the daemon along:
+
+```sh
+omarchy plugin update tech.alatcerdas.omavrything
+omarchy-shell tech.alatcerdas.omavrything setup   # or: overlay → gear → System daemon → Set up
+```
+
+The plugin restarts with the new QML. The system daemon is a separate binary:
+the setup action compares the installed daemon's `--version` against the plugin
+manifest and re-runs the installer when the daemon is older than the plugin
+(authenticate once in the polkit dialog) — the fetch verifies the new release
+against the digests pinned in the reviewed source, so an update can only install
+binaries the reviewed tree pinned. If the version footer at the bottom of the
+settings panel says "(version mismatch)", the daemon is behind the plugin — run
+the setup action.
+
 ## Removal
 
 Remove the plugin from the shell:
@@ -165,13 +191,16 @@ omarchy plugin remove tech.alatcerdas.omavrything --yes
 ```
 
 This removes the plugin (the bar widget, overlay, and service) and its
-registration in `~/.config/omarchy/shell.json`. It does **not** remove the system
-daemon the plugin self-provisioned; remove that with the uninstaller from a
-checkout or the release archive:
+registration in `~/.config/omarchy/shell.json`. It does **not** remove the
+system daemon. `omarchy plugin add` clones the full repo into the plugin
+directory, so the uninstaller is right there — no checkout or archive needed:
 
 ```sh
-sudo scripts/uninstall.sh       # the daemon, system integration, and plugin
+sudo ~/.config/omarchy/plugins/tech.alatcerdas.omavrything/scripts/uninstall.sh
+# the daemon, system integration, and the plugin copy
 ```
+
+(From a checkout or an extracted release archive it is `sudo scripts/uninstall.sh`.)
 
 `scripts/uninstall.sh` also removes the plugin, so it is the single command for a
 full removal. `--keep-config` keeps `/etc/omavrything/config.toml`, `--keep-user`

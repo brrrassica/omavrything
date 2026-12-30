@@ -49,11 +49,13 @@ NAV: list[tuple[str, list[tuple[str, str, str]]]] = [
         ("architecture", "docs/architecture.md", "Architecture"),
         ("decisions", "docs/decisions.md", "Decisions"),
         ("memory-optimization", "docs/memory-optimization.md", "Memory"),
+        ("benchmarks", "docs/benchmarks.md", "Benchmarks"),
         ("ffi-audit", "docs/ffi-audit.md", "FFI audit"),
         ("profiling", "docs/profiling.md", "Profiling"),
     ]),
     ("Contributing", [
         ("development", "docs/development.md", "Development"),
+        ("arm64-ci", "docs/arm64-ci.md", "arm64 CI"),
         ("e2e-checklist", "docs/e2e-checklist.md", "E2E checklist"),
     ]),
 ]

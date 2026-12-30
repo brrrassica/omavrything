@@ -5,8 +5,11 @@ structured events to stderr, which journald captures for the system service.
 
 ```sh
 journalctl -u omavrythingd -f          # system service
-tail -f "${XDG_STATE_HOME:-$HOME/.local/state}/omavrything/daemon.log"  # user-run daemon
+tail -f "${XDG_STATE_HOME:-$HOME/.local/state}/omavrything/daemon.log"  # a daemon started by scripts/restart-all.sh
 ```
+
+(A daemon run in the foreground by `scripts/run-daemon.sh` logs to the
+terminal, not to that file.)
 
 The default log level is `error`, so a healthy daemon is quiet. Raise the
 verbosity with `--log-level info` (or `debug`), the `log_level` config key, or
