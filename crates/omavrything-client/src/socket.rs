@@ -80,9 +80,16 @@ impl SocketClient {
             limited.read_line(&mut response_line)?;
         }
         if !response_line.ends_with('\n') {
-            // No newline within the cap: a line over MAX_LINE_BYTES, or the
-            // daemon dropped before answering. Either way the response is
-            // not a protocol answer.
+            // No newline within the cap. An empty read is a clean close
+            // before any answer (daemon down mid-accept, wrong socket peer);
+            // a partial line is either over MAX_LINE_BYTES or truncated.
+            // Either way the response is not a protocol answer, but the
+            // empty case should not advertise a size limit it never hit.
+            if response_line.is_empty() {
+                return Err(std::io::Error::other(
+                    "the daemon closed the connection without answering",
+                ));
+            }
             return Err(std::io::Error::other(format!(
                 "the daemon's response is not a complete line (limit {} bytes)",
                 omavrything_core::protocol::MAX_LINE_BYTES
@@ -311,6 +318,40 @@ mod tests {
         assert!(
             text.contains("not a complete line") || text.contains("reset"),
             "expected a protocol/connection error, got: {err}"
+        );
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_connection_closed_without_any_answer_names_that_in_the_error() {
+        // An empty read (EOF before any byte) is not a size problem — the
+        // error must not claim the response hit the line limit.
+        let dir =
+            std::env::temp_dir().join(format!("omavrything-client-eof0-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            // Hold briefly so the client's request write lands first, then
+            // close without writing anything.
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(stream);
+        });
+
+        let mut client = SocketClient::connect(&path).unwrap();
+        let err = client.search("report", 10, 0).unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.contains("closed the connection without answering") || text.contains("reset"),
+            "expected a clean-close or reset error, got: {err}"
+        );
+        assert!(
+            !text.contains("not a complete line"),
+            "the empty-EOF error must not claim a size limit: {err}"
         );
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
