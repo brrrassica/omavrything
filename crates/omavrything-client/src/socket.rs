@@ -292,8 +292,13 @@ mod tests {
 
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            // A partial answer, then the daemon drops.
+            // A partial answer, then hold: dropping immediately would RST
+            // before the client's request write lands (EPIPE race), which is
+            // a valid failure but not the one this test pins. Holding keeps
+            // the connection alive so the client reads the partial line and
+            // hits the EOF-without-newline branch deterministically.
             let _ = stream.write_all(b"{\"total\": ");
+            std::thread::sleep(std::time::Duration::from_millis(500));
         });
 
         let mut client = SocketClient::connect(&path).unwrap();
