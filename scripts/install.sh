@@ -428,10 +428,11 @@ else
   warn "could not start omavrythingd; run 'sudo systemctl enable --now omavrythingd'"
 fi
 
-# 5. Wait for the daemon to be ready. The daemon cold-scans before it serves, so
-# this can take several seconds on a large index. Wait for the socket (the
+# 5. Wait for the daemon to be ready. Startup is non-blocking: the daemon
+# serves as soon as it is up and runs the index walk in the background, so
+# both endpoints appear within a few seconds. Wait for the socket (the
 # widget/CLI search path) and then for the D-Bus name (the CLI status/config
-# path, registered only after the scan) so the install is complete when it
+# path) so the install is complete when it
 # returns and the user does not need a `sleep` before the first command.
 sock=/run/omavrything/omavrything.sock
 for _ in $(seq 1 300); do

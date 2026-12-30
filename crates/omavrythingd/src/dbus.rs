@@ -250,13 +250,19 @@ impl Manager {
         // newly excluded paths stop being served without waiting for the next
         // scheduled rescan.
         if key == "excludes" {
-            let _ = run_rescan(
+            if let Err(err) = run_rescan(
                 Arc::clone(&self.index),
                 Arc::clone(&self.config),
                 self.events.clone(),
                 "",
             )
-            .await;
+            .await
+            {
+                // The excludes ARE persisted; only the reconcile walk failed.
+                // Say so loudly instead of silently serving the old coverage
+                // until the next scheduled rescan (mirrors the mount path).
+                warn!(error = %err, "excludes changed but the reconcile rescan failed; the next scheduled rescan will apply them");
+            }
         }
         // Enabling NTFS detection indexes any partitions that are already
         // present; disabling it only records the preference (nothing is
@@ -271,9 +277,16 @@ impl Manager {
             if NTFS_STARTUP_RUNNING.swap(true, Ordering::SeqCst) {
                 return Ok(());
             }
-            let ownership = Arc::new(std::sync::Mutex::new(crate::ntfs::MountOwnership::load(
-                crate::ntfs::default_ownership_path(),
-            )));
+            // The ownership state file is a disk read: keep it off the bus
+            // executor (issue-191 discipline).
+            let ownership_path = crate::ntfs::default_ownership_path();
+            let ownership = Arc::new(std::sync::Mutex::new(
+                tokio::task::spawn_blocking(move || {
+                    crate::ntfs::MountOwnership::load(ownership_path)
+                })
+                .await
+                .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?,
+            ));
             let index = Arc::clone(&self.index);
             let policy = Arc::clone(&self.policy);
             let config = Arc::clone(&self.config);
@@ -648,7 +661,15 @@ impl Manager {
     ) -> zbus::fdo::Result<()> {
         authorize(&header, connection, polkit::ACTION).await?;
         let device = PathBuf::from(device);
-        let Some(mount_point) = volumes::existing_mount_point(&device) else {
+        // /proc/mounts is a file read: keep it off the bus executor (the
+        // issue-191 discipline — every blocking call in an async method goes
+        // to spawn_blocking).
+        let probe_device = device.clone();
+        let mount_point =
+            tokio::task::spawn_blocking(move || volumes::existing_mount_point(&probe_device))
+                .await
+                .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+        let Some(mount_point) = mount_point else {
             return Ok(());
         };
         let unmount_device = device.clone();
