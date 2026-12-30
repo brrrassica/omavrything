@@ -1,6 +1,8 @@
 # Fingerprint of every file that goes into the release archive.
 # Regenerate with scripts/checksums-add.sh after scripts/package-release.sh.
 # Verify with scripts/archive-inputs.sh --check.
+# Format: <mode>  <sha256>  <path>
+#
 644  acf1a76c1bfa22f9b51d7828ff9ca773cd4c06c86b5af8bd47fb01192180637c  LICENSE
 644  09b6343ec8579e5e80dcde2fbaec9b8b94d82bb4a2fc7655d1f2d783dcfea404  README.md
 644  cc268470bb0da02a3901230284179a5d7afaf31cb3c35abd70bb1da566ca829d  data/config/config.toml
