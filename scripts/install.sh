@@ -207,11 +207,17 @@ if [[ "$no_verify" == 0 ]]; then
   # see scripts/checksums-add.sh). A checkout whose released digests were
   # rewritten or removed is refused here, at root, no matter what the
   # binaries match; a deliberate re-pin must remove the recorded file first.
+  # An entry whose NAME is absent from the new pin file is the normal
+  # rotation on the archive path: the embedded file carries only the current
+  # release's entries, so an older version's recorded pin is naturally gone.
+  # Skipping it loses nothing — the current version's entries are still
+  # hard-required below, and a rewritten digest keeps its name and dies.
   recorded="/usr/lib/omavrything/daemon-checksums.txt"
   if [[ -f "$recorded" ]]; then
     while read -r digest name; do
       [[ -n "$name" && "$digest" != "#"* ]] || continue
       current="$(awk -v f="$name" '$2 == f { print $1; exit }' "$checksums")"
+      [[ -n "$current" ]] || continue
       [[ "$current" == "$digest" ]] ||
         die "pinned digest for $name differs from the recorded install pins in $recorded; if this re-pin was deliberate, remove $recorded and re-run (or run sudo ./scripts/uninstall.sh once, which removes it)"
     done <"$recorded"

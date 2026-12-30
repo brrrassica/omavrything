@@ -144,3 +144,6 @@ if compgen -G "$dist/omavrything-${version_re}-*.zip" >/dev/null; then
     echo "Every built zip has a pin entry."
   fi
 fi
+
+# The inverse check above only sets `fail`; the gate must actually fail on it.
+[[ "$fail" -eq 0 ]] || exit 1
