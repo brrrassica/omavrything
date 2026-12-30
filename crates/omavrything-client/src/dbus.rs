@@ -51,6 +51,21 @@ pub struct DbusClient {
 /// error instead of an eternal hang, not to bound normal work.
 const DBUS_METHOD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
+/// Whether `err` is a method-reply timeout: the proxy's `method_timeout`
+/// fired and zbus surfaced it as an I/O error of kind `TimedOut`
+/// (zbus 6.x `runtime::timeout`).
+///
+/// Distinguishing this from a daemon-reported failure lets the CLI add a
+/// hint where the timeout is expected to mean "the inline walk is still
+/// running" (issue #199): the daemon's MountVolume times out client-side
+/// after 600 s while a huge volume is still being indexed.
+pub fn is_method_timeout(err: &zbus::Error) -> bool {
+    matches!(
+        err,
+        zbus::Error::InputOutput(e) if e.kind() == std::io::ErrorKind::TimedOut
+    )
+}
+
 impl DbusClient {
     /// Connect to the system bus and bind the manager proxy.
     pub async fn connect() -> zbus::Result<Self> {

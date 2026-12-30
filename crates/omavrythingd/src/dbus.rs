@@ -41,6 +41,31 @@ pub enum IndexEvent {
     },
 }
 
+/// Typed errors for the scan methods (issue #199).
+///
+/// The supersession outcome used to travel as `fdo::Error::Failed` with its
+/// reason inside the message, matched with `contains("superseded")` — a
+/// reworded message would silently break the MountVolume retry. These
+/// variants cross the wire as stable error names
+/// (`tech.alatcerdas.omavrything.<Variant>`), so both the daemon's own
+/// MountVolume retry and any D-Bus client can match them structurally.
+#[derive(Debug, zbus::DBusError)]
+#[zbus(prefix = "tech.alatcerdas.omavrything")]
+enum ScanError {
+    /// A newer scan superseded this one; retry once the newer walk ends.
+    Superseded,
+    /// The daemon is shutting down; do not retry.
+    ShuttingDown,
+    /// The requested root is not an indexed root.
+    UnknownRoot(String),
+    /// The scan walk failed inside the blocking task.
+    Panicked(String),
+    /// Everything else (polkit denial, internal failures), passed through
+    /// with its own error name.
+    #[zbus(error)]
+    ZBus(zbus::Error),
+}
+
 /// The `tech.alatcerdas.omavrything.Manager` interface.
 pub struct Manager {
     index: Arc<IndexManager>,
@@ -182,13 +207,20 @@ impl Manager {
     }
 
     /// Rescan all roots (empty `root`) or a single root; returns entries added.
+    ///
+    /// The error is the typed [`ScanError`]: a superseded rescan reaches the
+    /// client as `tech.alatcerdas.omavrything.Superseded`, not as a generic
+    /// `Failed` whose message would have to be string-matched.
     async fn rescan(
         &self,
         root: String,
         #[zbus(header)] header: zbus::message::Header<'_>,
         #[zbus(connection)] connection: &zbus::Connection,
-    ) -> zbus::fdo::Result<u64> {
-        authorize(&header, connection, polkit::ACTION).await?;
+    ) -> Result<u64, ScanError> {
+        authorize(&header, connection, polkit::ACTION)
+            .await
+            .map_err(zbus::Error::from)
+            .map_err(ScanError::from)?;
         run_rescan(
             Arc::clone(&self.index),
             Arc::clone(&self.config),
@@ -535,11 +567,14 @@ impl Manager {
                     indexed = true;
                     break;
                 }
-                Err(err) if err.to_string().contains("superseded") => {
+                // Structural supersession match (issue #199): the typed
+                // error replaced an `err.to_string().contains("superseded")`
+                // probe whose breakage a reworded message would have hidden.
+                Err(ScanError::Superseded) => {
                     warn!(device = %device.display(), attempt, "mount rescan superseded; retrying");
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                 }
-                Err(err) => return Err(err),
+                Err(err) => return Err(zbus::fdo::Error::Failed(err.to_string())),
             }
         }
         if !indexed {
@@ -746,16 +781,14 @@ async fn run_rescan(
     config: Arc<SharedConfig>,
     events: UnboundedSender<IndexEvent>,
     root: &str,
-) -> zbus::fdo::Result<u64> {
+) -> Result<u64, ScanError> {
     if !root.is_empty() {
         let known = index
             .roots()
             .iter()
             .any(|r| r.path.as_path() == Path::new(root));
         if !known {
-            return Err(zbus::fdo::Error::InvalidArgs(format!(
-                "unknown root: {root}"
-            )));
+            return Err(ScanError::UnknownRoot(root.to_string()));
         }
     }
 
@@ -809,11 +842,11 @@ async fn run_rescan(
                 .generation_cell()
                 .load(std::sync::atomic::Ordering::Relaxed)
                 != generation;
-            return Err(zbus::fdo::Error::Failed(if superseded {
-                "rescan superseded by a newer scan".into()
+            return Err(if superseded {
+                ScanError::Superseded
             } else {
-                "daemon shutting down".into()
-            }));
+                ScanError::ShuttingDown
+            });
         }
         let report = task_index.with_index_mut(|idx| {
             // Re-check UNDER the lock, fused with the apply (mirrors
@@ -843,11 +876,11 @@ async fn run_rescan(
                     .generation_cell()
                     .load(std::sync::atomic::Ordering::Relaxed)
                     != generation;
-                return Err(zbus::fdo::Error::Failed(if superseded {
-                    "rescan superseded by a newer scan".into()
+                return Err(if superseded {
+                    ScanError::Superseded
                 } else {
-                    "daemon shutting down".into()
-                }));
+                    ScanError::ShuttingDown
+                });
             }
         };
         Ok((report.entries as u64, report.errors as u64))
@@ -855,10 +888,10 @@ async fn run_rescan(
     .await
     // A panic inside the blocking task (JoinError) must not be reported as a
     // successful "0 entries added": the caller would conclude the index is
-    // reconciled when it may not be. Surface it as a D-Bus error.
+    // reconciled when it may not be. Surface it as a typed scan error.
     .unwrap_or_else(|join_err| {
         error!(error = %join_err, "rescan task panicked");
-        Err(zbus::fdo::Error::Failed("rescan task panicked".into()))
+        Err(ScanError::Panicked("rescan task panicked".into()))
     });
 
     // Only the scan that is STILL the current generation owns the flag: a
@@ -869,10 +902,7 @@ async fn run_rescan(
     // A rescan is user-driven (the control interface or a volume mount), so it
     // counts as activity and restarts the idle-eviction timer.
     index.touch();
-    if let Err(err) = &added {
-        return Err(err.clone());
-    }
-    let (added, errors) = added.unwrap();
+    let (added, errors) = added?;
     let entries = index.len() as u64;
     let _ = events.send(IndexEvent::ScanProgress {
         phase: "done".into(),
@@ -1087,6 +1117,11 @@ mod tests {
         let err = run_rescan(Arc::clone(&index), config, tx, "/unknown")
             .await
             .unwrap_err();
-        assert!(matches!(err, zbus::fdo::Error::InvalidArgs(_)));
+        // Issue #199: the unknown-root rejection is typed, not a generic
+        // InvalidArgs whose meaning lives only in its message.
+        assert!(
+            matches!(err, ScanError::UnknownRoot(ref root) if root == "/unknown"),
+            "{err:?}"
+        );
     }
 }

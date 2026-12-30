@@ -5,7 +5,7 @@
 //! a human-readable output and, where it makes sense, a `--json` mode for
 //! scripting.
 
-use omavrything_client::{DbusClient, SocketClient};
+use omavrything_client::{DbusClient, SocketClient, is_method_timeout};
 use omavrything_core::VERSION;
 
 fn main() {
@@ -430,6 +430,17 @@ fn mount_volume(device: &str) -> i32 {
                 }
                 Err(err) => {
                     eprint_line(&format!("mount failed: {err}"));
+                    if is_method_timeout(&err) {
+                        // The daemon indexes the mounted volume INLINE in
+                        // this call; the 600 s client timeout can fire while
+                        // that walk is still running. The mount itself
+                        // succeeded — only the reply was not seen.
+                        eprint_line(
+                            "the daemon is still working (the client method timeout \
+                             fired); the volume is likely mounted and will be \
+                             indexed when the daemon finishes — check 'omavry status'",
+                        );
+                    }
                     1
                 }
             }

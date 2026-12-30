@@ -8,4 +8,5 @@ pub mod dbus;
 pub mod socket;
 
 pub use dbus::DbusClient;
+pub use dbus::is_method_timeout;
 pub use socket::SocketClient;
