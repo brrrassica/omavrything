@@ -36,7 +36,8 @@ use omavrything_core::index::Index;
 use omavrything_core::live::FsEvent;
 use omavrything_core::protocol::{IndexState, Method, Response, ResultItem, parse_request};
 use omavrything_core::scan::{
-    ScanCancel, ScanConfig, ScanReport, apply_rescan, plan_rescan_cancellable, scan, scan_subtree,
+    ScanCancel, ScanConfig, ScanReport, apply_rescan, plan_rescan_cancellable, plan_subtree_rescan,
+    scan,
 };
 use omavrything_core::snapshot::{self, WarmStart};
 use omavrything_core::watch::Watcher;
@@ -809,9 +810,7 @@ fn watch_new_roots(watcher: &mut Watcher, index: &IndexManager, known: &mut Hash
         if !known.insert(path.clone()) {
             continue;
         }
-        if let Err(err) = watcher.watch_dir(&path) {
-            warn!(path = %path.display(), error = %err, "watch failed");
-        }
+        watcher.watch_dir(&path);
     }
 }
 
@@ -882,13 +881,7 @@ fn run_watcher(
             watcher.clear_failed();
             for root in index.roots() {
                 let path = root.path.clone();
-                if let Err(err) = watcher.watch_dir(&path) {
-                    warn!(
-                        path = %path.display(),
-                        error = %err,
-                        "watch failed after excludes change"
-                    );
-                }
+                watcher.watch_dir(&path);
             }
             // Publish unconditionally: the re-walk re-attempted every watch,
             // so the failure set may have changed without growing (a healed
@@ -947,9 +940,7 @@ fn run_watcher(
                         watcher.clear_failed();
                         for root in index.roots() {
                             let path = root.path.clone();
-                            if let Err(err) = watcher.watch_dir(&path) {
-                                warn!(path = %path.display(), error = %err, "watch failed after overflow rescan");
-                            }
+                            watcher.watch_dir(&path);
                         }
                         // Publish unconditionally: the re-walk re-attempted
                         // every watch, so the failure SET may have changed
@@ -1031,11 +1022,10 @@ fn rescan_roots(
         errors: 0,
     });
     // Participate in the A3 supersession protocol like the D-Bus rescan:
-    // bumping the generation stops any walk already running (no two full
-    // walks doubling the I/O), and marks this one as the scan the status flag
-    // describes.
-    let generation = config.bump_scan_generation();
-    config.set_scanning(true);
+    // begin_scan bumps the generation (stopping any walk already running —
+    // no two full walks doubling the I/O) and raises the status flag as one
+    // mutex-tied step, so the flag cannot be stranded by a preemption.
+    let generation = config.begin_scan();
     let scan = config.scan();
     // A3: the walk stops promptly on shutdown or when a newer rescan
     // supersedes this one.
@@ -1045,31 +1035,39 @@ fn rescan_roots(
     // the whole index (which doubled peak memory).
     let plan = plan_rescan_cancellable(&scan, Some(&cancel));
     let cancelled = cancel.cancelled();
-    let superseded = config.generation_cell().load(Ordering::Relaxed) != generation;
-    let (report, entries) = if cancelled {
+    let (report, entries, applied) = if cancelled {
         warn!("rescan superseded or shutting down; discarding the partial plan");
-        (ScanReport::default(), index.len() as u64)
+        (ScanReport::default(), index.len() as u64, false)
     } else {
         index.with_index_mut(|idx| {
+            // Re-check UNDER the lock, fused with the apply: a generation bump
+            // landing between the walk's last cancellation check and this lock
+            // must not let the stale plan win the apply. The lock makes the
+            // decision atomic against every other applier, so the newest
+            // generation's plan always lands last.
+            if cancel.cancelled() {
+                return (ScanReport::default(), idx.len() as u64, false);
+            }
             let report = apply_rescan(idx, plan);
             // A rescan tombstones stale records and appends the new
             // entries; drop the tombstones once they dominate, then
             // reclaim the doubled capacity (rc6 RSS spike).
             idx.compact_if_needed();
             idx.shrink();
-            (report, idx.len() as u64)
+            (report, idx.len() as u64, true)
         })
     };
     // Only the scan that is STILL the current generation owns the status flag
     // and the error bookkeeping: a superseded walk exiting later must not
     // clear `scanning` while the newer walk runs, nor wipe the newer scan's
-    // error sample with an empty default report.
-    if !cancelled && !superseded {
-        config.set_scanning(false);
-        config.set_last_scan_errors(report.errors, report.error_paths.clone());
-    } else if !superseded {
-        // Cancelled but still current (shutdown path): release the flag.
-        config.set_scanning(false);
+    // error sample with an empty default report. `applied` was decided under
+    // the lock together with the apply itself, so the decision sees every
+    // bump that landed during the lock wait.
+    if applied {
+        config.finish_scan(generation, report.errors, report.error_paths.clone());
+    } else if config.shutting_down() {
+        // Cancelled by shutdown while still current: release the flag.
+        config.release_scan_flag(generation);
     }
     trim_heap();
     if !report.error_paths.is_empty() {
@@ -1133,18 +1131,37 @@ fn run_scheduler(
             polls = 0;
             let unwatched = config.unwatched();
             if !unwatched.is_empty() && !config.shutting_down() {
-                let scan = config.scan();
-                let entries = index.with_index_mut(|idx| {
-                    for path in &unwatched {
-                        scan_subtree(idx, path, &scan);
-                    }
-                    idx.len() as u64
-                });
-                info!(
-                    subtrees = unwatched.len(),
-                    "targeted rescan of unwatched subtrees"
-                );
-                let _ = events.send(IndexEvent::Changed { entries });
+                // Lock hygiene (the plan/apply split used by rescan_roots):
+                // the traversal runs OUTSIDE the index write lock and only
+                // the reconcile takes it. Walking under the lock stalled
+                // every search for the whole traversal (up to 256 subtrees),
+                // and a SIGTERM arriving mid-walk blocked the shutdown
+                // handler on the same lock until TimeoutStopSec expired and
+                // SIGKILL discarded the shutdown snapshot. This pass does
+                // NOT bump the scan generation — a routine freshness walk
+                // must not supersede a user's rescan — but it YIELDS to one:
+                // the cancel fires when a rescan bumps the generation or
+                // shutdown begins, so a stale plan can never apply.
+                let mut scan = config.scan();
+                scan.roots = unwatched.clone();
+                let cancel = ScanCancel::new(config.generation_cell(), config.shutdown_cell());
+                let plan = plan_subtree_rescan(&scan, &unwatched, Some(&cancel));
+                if !cancel.cancelled() {
+                    let entries = index.with_index_mut(|idx| {
+                        // Re-check UNDER the lock, fused with the apply (see
+                        // rescan_roots): a bump landing during the lock wait
+                        // must not apply a stale plan.
+                        if !cancel.cancelled() {
+                            apply_rescan(idx, plan);
+                        }
+                        idx.len() as u64
+                    });
+                    info!(
+                        subtrees = unwatched.len(),
+                        "targeted rescan of unwatched subtrees"
+                    );
+                    let _ = events.send(IndexEvent::Changed { entries });
+                }
             }
         }
     }

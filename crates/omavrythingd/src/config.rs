@@ -72,6 +72,12 @@ pub struct SharedConfig {
     /// overwrite each other's persisted changes (issue 145/146). Held only
     /// around the file save, never together with `state`.
     state_save: Mutex<()>,
+    /// Ties `scan_generation` bumps to the `scanning` flag: bump+set and
+    /// check+clear run under one tiny mutex, so "the last bumper clears" is
+    /// actually enforced (two plain stores allowed a preemption between them
+    /// to strand `scanning=true` — a cancelled scan setting the flag the
+    /// newer scan had already cleared). Held only for those few stores.
+    scan_protocol: Mutex<()>,
 }
 
 impl SharedConfig {
@@ -96,6 +102,7 @@ impl SharedConfig {
             state: RwLock::new(init.state),
             state_path: init.state_path,
             state_save: Mutex::new(()),
+            scan_protocol: Mutex::new(()),
         }
     }
 
@@ -123,6 +130,40 @@ impl SharedConfig {
     /// the previous scan's cancel token goes stale and its walk stops.
     pub fn bump_scan_generation(&self) -> u64 {
         self.scan_generation.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Begin a scan under the protocol mutex: supersede any running scan and
+    /// raise the scanning flag as ONE step. Callers must eventually pair this
+    /// with [`finish_scan`](Self::finish_scan) or
+    /// [`abandon_scan`](Self::abandon_scan).
+    pub fn begin_scan(&self) -> u64 {
+        let _protocol = self.scan_protocol.lock().unwrap_or_else(|e| e.into_inner());
+        let generation = self.bump_scan_generation();
+        self.set_scanning(true);
+        generation
+    }
+
+    /// End a scan that APPLIED its plan: release the flag and record the
+    /// error sample iff this scan is still the current generation — a
+    /// superseded scan exiting late clears neither, because the newer owner
+    /// manages both.
+    pub fn finish_scan(&self, generation: u64, errors: usize, error_paths: Vec<String>) {
+        let _protocol = self.scan_protocol.lock().unwrap_or_else(|e| e.into_inner());
+        if self.scan_generation.load(Ordering::Relaxed) == generation {
+            self.set_scanning(false);
+            self.set_last_scan_errors(errors, error_paths);
+        }
+    }
+
+    /// End a scan that produced nothing to record (shutdown-cancelled, or an
+    /// apply-path whose error sample was already recorded under the index
+    /// lock): release the flag iff still the current generation, leave the
+    /// error sample alone.
+    pub fn release_scan_flag(&self, generation: u64) {
+        let _protocol = self.scan_protocol.lock().unwrap_or_else(|e| e.into_inner());
+        if self.scan_generation.load(Ordering::Relaxed) == generation {
+            self.set_scanning(false);
+        }
     }
 
     /// Mark the daemon as shutting down (A3): running scans stop promptly.

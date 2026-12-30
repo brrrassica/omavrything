@@ -90,7 +90,11 @@ impl Watcher {
     /// not crossed (the scanner never indexes them, so their events would only
     /// be discarded) and a `(dev, inode)` visited set breaks bind-mount cycles
     /// where `read_dir` would keep yielding the bind target (issue 165).
-    pub fn watch_dir(&mut self, dir: &Path) -> io::Result<()> {
+    /// Recursively watch `dir` (boundaries + excludes + cycle-safe). Watch
+    /// failures never abort the walk: every failure is recorded in the failed
+    /// set (surfaced as `unwatched_dirs` and retried by the targeted rescan),
+    /// and this function therefore cannot fail — callers have no Err branch.
+    pub fn watch_dir(&mut self, dir: &Path) {
         let boundaries = mount_boundaries();
         let root_meta = fs::metadata(dir).ok();
         let root_dev = root_meta.as_ref().map(|m| m.dev());
@@ -177,7 +181,6 @@ impl Watcher {
                 stack.push(path);
             }
         }
-        Ok(())
     }
 
     /// Directories that could not be watched (watch-limit exhaustion).
@@ -448,7 +451,7 @@ mod tests {
         }
 
         let mut watcher = Watcher::new().unwrap();
-        watcher.watch_dir(&base).expect("watch_dir must terminate");
+        watcher.watch_dir(&base);
 
         // The real subtree (base, sub) is watched; the mount point itself is
         // not (the mountinfo boundary set prunes it), and the cycle target is
@@ -468,7 +471,7 @@ mod tests {
         fs::create_dir_all(&base).unwrap();
 
         let mut watcher = Watcher::new().unwrap();
-        watcher.watch_dir(&base).unwrap();
+        watcher.watch_dir(&base);
 
         let file = base.join("created.txt");
         fs::File::create(&file).unwrap().write_all(b"hi").unwrap();
@@ -491,7 +494,7 @@ mod tests {
         fs::create_dir_all(&base).unwrap();
 
         let mut watcher = Watcher::new().unwrap();
-        watcher.watch_dir(&base).unwrap();
+        watcher.watch_dir(&base);
 
         let from = base.join("from.txt");
         let to = base.join("to.txt");
@@ -524,7 +527,7 @@ mod tests {
         fs::create_dir_all(&outside).unwrap();
 
         let mut watcher = Watcher::new().unwrap();
-        watcher.watch_dir(&base).unwrap();
+        watcher.watch_dir(&base);
 
         let from = base.join("leaving.txt");
         fs::write(&from, b"x").unwrap();
@@ -553,7 +556,7 @@ mod tests {
         fs::create_dir_all(&outside).unwrap();
 
         let mut watcher = Watcher::new().unwrap();
-        watcher.watch_dir(&base).unwrap();
+        watcher.watch_dir(&base);
         assert_eq!(
             watcher.watch_count(),
             3,
@@ -597,7 +600,7 @@ mod tests {
         fs::create_dir_all(base.join("moved/nested")).unwrap();
 
         let mut watcher = Watcher::new().unwrap();
-        watcher.watch_dir(&base).unwrap();
+        watcher.watch_dir(&base);
         assert_eq!(
             watcher.watch_count(),
             3,
@@ -650,7 +653,7 @@ mod tests {
         fs::create_dir_all(&base).unwrap();
 
         let mut watcher = Watcher::new().unwrap();
-        watcher.watch_dir(&base).unwrap();
+        watcher.watch_dir(&base);
         // A real descriptor is used as a stand-in: the overflow's own `wd`
         // is -1 and `inotify::WatchDescriptor` cannot be constructed with it
         // outside the inotify crate, but the handler never reads it.
@@ -690,7 +693,7 @@ mod tests {
         std::os::unix::fs::symlink(base.join("real"), base.join("inside-link")).unwrap();
 
         let mut watcher = Watcher::new().unwrap();
-        watcher.watch_dir(&base).unwrap();
+        watcher.watch_dir(&base);
 
         // Only base, real and real/nested are watched. The scanner indexes each
         // symlink as a single record and never descends through it, so the
@@ -727,7 +730,7 @@ mod tests {
 
         let mut watcher = Watcher::new().unwrap();
         watcher.set_excludes(GlobSet::new(&["**/.cache/**".to_string()]));
-        watcher.watch_dir(&base).unwrap();
+        watcher.watch_dir(&base);
 
         // Only `base` and `keep` are watched; the excluded `.cache` subtree is
         // skipped during the recursive descent.
@@ -764,7 +767,7 @@ mod tests {
 
         let mut watcher = Watcher::new().unwrap();
         watcher.set_excludes(GlobSet::new(&["**/.cache/**".to_string()]));
-        watcher.watch_dir(&base).unwrap();
+        watcher.watch_dir(&base);
         assert_eq!(
             watcher.watch_count(),
             2,
@@ -774,7 +777,7 @@ mod tests {
         // A runtime exclude update removes `.cache` from the set; the watcher
         // re-walk then installs watches for the subtree it previously skipped.
         watcher.set_excludes(GlobSet::default());
-        watcher.watch_dir(&base).unwrap();
+        watcher.watch_dir(&base);
         assert_eq!(
             watcher.watch_count(),
             4,
@@ -805,7 +808,7 @@ mod tests {
         fs::create_dir_all(base.join("keep")).unwrap();
 
         let mut watcher = Watcher::new().unwrap();
-        watcher.watch_dir(&base).unwrap();
+        watcher.watch_dir(&base);
         assert_eq!(watcher.watch_count(), 4);
 
         // Excluding a subtree at runtime must drop its watches, not just stop
@@ -840,7 +843,7 @@ mod tests {
         fs::create_dir_all(old.join("nested")).unwrap();
 
         let mut watcher = Watcher::new().unwrap();
-        watcher.watch_dir(&base).unwrap();
+        watcher.watch_dir(&base);
         assert_eq!(
             watcher.watch_count(),
             3,
@@ -907,7 +910,7 @@ mod tests {
         fs::create_dir_all(&base).unwrap();
 
         let mut watcher = Watcher::new().unwrap();
-        watcher.watch_dir(&base).unwrap();
+        watcher.watch_dir(&base);
 
         let old_dir = base.join("old");
         let new_dir = base.join("new");

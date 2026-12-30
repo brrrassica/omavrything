@@ -512,8 +512,39 @@ pub fn plan_rescan(config: &ScanConfig) -> RescanPlan {
 /// Like [`plan_rescan`], but the walk stops promptly when `cancel` fires (A3):
 /// on shutdown or when a newer rescan supersedes this one.
 pub fn plan_rescan_cancellable(config: &ScanConfig, cancel: Option<&ScanCancel>) -> RescanPlan {
+    plan_roots(config, resolve_roots(config), cancel)
+}
+
+/// Plan a rescan of explicit SUBTREES — the scheduler's pass over the
+/// directories the watcher could not watch (A5). The walk honors the same
+/// contracts as [`scan_subtree`] (an excluded walk root contributes nothing,
+/// issue #36; removable gating via `config.allow_removable`) and the same
+/// cancellation as [`plan_rescan_cancellable`], so the caller can walk
+/// OUTSIDE the index write lock and apply the plan under it.
+pub fn plan_subtree_rescan(
+    config: &ScanConfig,
+    roots: &[PathBuf],
+    cancel: Option<&ScanCancel>,
+) -> RescanPlan {
     let excludes = GlobSet::new(&config.excludes);
-    let roots = resolve_roots(config);
+    let mounts = mounts::read_mounts().unwrap_or_default();
+    let resolved = roots
+        .iter()
+        // An excluded walk root must not contribute entries, even when the
+        // caller hands the path to us directly (issue #36).
+        .filter(|r| excludes.is_empty() || !excludes.matches(r))
+        .map(|r| (r.clone(), fs_kind_for_path(&mounts, r)))
+        .collect();
+    plan_roots(config, resolved, cancel)
+}
+
+/// Walk `roots` (already resolved + filtered) into a plan.
+fn plan_roots(
+    config: &ScanConfig,
+    roots: Vec<(PathBuf, FsKind)>,
+    cancel: Option<&ScanCancel>,
+) -> RescanPlan {
+    let excludes = GlobSet::new(&config.excludes);
     let errors = ScanErrors::new();
     let boundaries = mount_boundaries();
     let mount_table = mounts::read_mounts().unwrap_or_default();

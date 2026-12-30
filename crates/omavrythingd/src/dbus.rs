@@ -748,8 +748,7 @@ async fn run_rescan(
     // flag and the error bookkeeping (a superseded scan exiting later must
     // not clear `scanning` while the newer walk runs, nor wipe its error
     // sample).
-    let generation = config.bump_scan_generation();
-    config.set_scanning(true);
+    let generation = config.begin_scan();
 
     let root = root.to_string();
     let task_index = Arc::clone(&index);
@@ -795,19 +794,41 @@ async fn run_rescan(
                 "daemon shutting down".into()
             }));
         }
-        let report = task_index.with_index_mut(|idx| apply_rescan(idx, plan));
-        // Only the scan that is STILL the current generation owns the error
-        // bookkeeping (mirrors rescan_roots in main.rs): this scan's
-        // with_index_mut can land after a newer scan's, and an unguarded
-        // set_last_scan_errors would wipe the newer walk's error sample
-        // with a partial-walk one.
-        if task_config
-            .generation_cell()
-            .load(std::sync::atomic::Ordering::Relaxed)
-            == generation
-        {
+        let report = task_index.with_index_mut(|idx| {
+            // Re-check UNDER the lock, fused with the apply (mirrors
+            // rescan_roots in main.rs): a bump landing between the walk's
+            // last cancellation check and this lock must not apply a stale
+            // plan or record its bookkeeping. The lock makes the decision
+            // atomic against every other applier, so the newest generation's
+            // plan always lands last.
+            if cancel.cancelled() {
+                return None;
+            }
+            let report = apply_rescan(idx, plan);
+            // Only the scan that is STILL the current generation (decided
+            // under the same lock as the apply) owns the error bookkeeping:
+            // an unguarded set would wipe the newer walk's error sample with
+            // a partial-walk one.
             task_config.set_last_scan_errors(report.errors, report.error_paths.clone());
-        }
+            Some(report)
+        });
+        let report = match report {
+            Some(report) => report,
+            None => {
+                // Superseded or shutting down in the check→lock window: the
+                // same distinct outcomes as the pre-apply check above (a
+                // superseded scan is worth retrying, a shutdown is not).
+                let superseded = task_config
+                    .generation_cell()
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    != generation;
+                return Err(zbus::fdo::Error::Failed(if superseded {
+                    "rescan superseded by a newer scan".into()
+                } else {
+                    "daemon shutting down".into()
+                }));
+            }
+        };
         Ok((report.entries as u64, report.errors as u64))
     })
     .await
@@ -821,14 +842,9 @@ async fn run_rescan(
 
     // Only the scan that is STILL the current generation owns the flag: a
     // superseded scan exiting late must not report scanning=false while the
-    // newer walk is still running.
-    if config
-        .generation_cell()
-        .load(std::sync::atomic::Ordering::Relaxed)
-        == generation
-    {
-        config.set_scanning(false);
-    }
+    // newer walk is still running. (The error sample was recorded under the
+    // index lock, fused with the apply.)
+    config.release_scan_flag(generation);
     // A rescan is user-driven (the control interface or a volume mount), so it
     // counts as activity and restarts the idle-eviction timer.
     index.touch();
