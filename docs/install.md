@@ -11,16 +11,20 @@ compatibility with earlier Omarchy releases that used waybar.
 omarchy plugin add https://github.com/brrrassica/omavrything.git --enable
 ```
 
-The plugin **self-provisions** the system daemon. On first start it fetches the
-release binaries and verifies them against SHA-256 digests pinned in the
+The plugin does NOT install the daemon on its own. No polkit prompt is ever
+raised automatically (a deliberate rule after the 2026-12-04 marketplace
+finding): setting up the system daemon is an **explicit user action** from the
+search overlay's settings panel — gear icon → **System daemon → Set up** — or
+the `omarchy-shell tech.alatcerdas.omavrything setup` IPC. The setup fetches
+the release binaries and verifies them against SHA-256 digests pinned in the
 reviewed source (`scripts/daemon-checksums.txt`), then escalates with
 `pkexec` to run `scripts/install.sh --from-plugin` as root. The installer
 re-verifies the binaries against the same pinned digests before it copies them
 into `/usr/bin` and runs them as root. The Omarchy polkit
-agent (`omarchy.polkit`) shows a GUI authentication dialog; **authenticate once
-when prompted**. The daemon, the `omavrything` user/group, the systemd service,
-and the D-Bus/polkit policy are installed and started for you — no terminal and
-no manual command. Then bind a hotkey (§4).
+agent (`omarchy.polkit`) shows a GUI authentication dialog; **authenticate
+once when prompted**. The daemon, the `omavrything` user/group, the systemd
+service, and the D-Bus/polkit policy are installed and started for you — no
+terminal and no manual command. Then bind a hotkey (§4).
 
 The bootstrap compares the installed daemon's `--version` with the plugin
 manifest. After a plugin update it re-runs the installer for the new version

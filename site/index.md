@@ -51,8 +51,9 @@ The UX is openly inspired by [Voidtools' Everything](https://www.voidtools.com/)
 
 ## Install
 
-**Recommended (marketplace plugin)** — one command, the plugin self-provisions
-the daemon on first use:
+**Recommended (marketplace plugin)** — one command to install the plugin; the
+system daemon is then set up with one explicit click in the overlay's settings
+panel (the plugin never raises the polkit prompt on its own):
 
 ```sh
 omarchy plugin add https://github.com/brrrassica/omavrything.git --enable

@@ -309,8 +309,11 @@ omarchy-shell tech.alatcerdas.omavrything ping
 **Symptom:** after `omarchy plugin add … --enable`, the widget shows "Search
 daemon unavailable" and no authentication dialog appears.
 
-The plugin self-provisions the system daemon on first start by running
-`scripts/bootstrap.sh`, which escalates with `pkexec`. That needs a **polkit
+Nothing is wrong yet: **the plugin never prompts on its own.** Installing the
+system daemon is an explicit action — open the search overlay (click the bar
+widget or press the hotkey), open the settings panel, and click
+**System daemon → Set up** (or run `omarchy-shell tech.alatcerdas.omavrything
+setup`). Only THAT raises the pkexec prompt, which needs a **polkit
 authentication agent** running in the session. Omarchy ships one as a shell
 plugin (`omarchy.polkit`); it runs inside the `omarchy-shell` process, so it does
 **not** appear as a separate process in `pgrep` — do not conclude "no agent" from

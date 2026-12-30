@@ -387,8 +387,9 @@ flowchart TD
   `QClipboard::dataChanged` and synchronously reads foreign text over the Wayland
   transfer with no aggregate byte limit and no total deadline, so a streaming
   clipboard owner could stall or exhaust the shared shell with no paste action
-  and no field focus. A custom input has no clipboard connection at all, so the
-  class cannot recur. Because the plugin is `keepLoaded`, the field is still
+  and no field focus. A custom input has no AMBIENT clipboard connection (the only
+  clipboard read is the explicit, bounded Ctrl+V path added in 0.3.0: `timeout 1`,
+  8 KiB cap, plain text only), so the class cannot recur. Because the plugin is `keepLoaded`, the field is still
   created lazily by a `Loader` gated on the open state and torn down on close.
 - **Results table:** shows name, size, modified time, and path so duplicate
   names are distinguishable. Column headers re-sort the current page

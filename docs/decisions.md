@@ -237,7 +237,9 @@ handling), not a `TextInput`: on Qt 6.12 a native editable `TextInput` connects
 to `QClipboard::dataChanged` and synchronously reads the foreign text over the
 Wayland transfer with no aggregate byte limit and no total deadline, so a
 streaming clipboard owner could stall or exhaust the shared shell with no paste
-action and no field focus. A custom input has no clipboard connection at all.
+action and no field focus. A custom input has no AMBIENT clipboard connection
+(amended 2026-12-30: v0.3.0 added an explicit, bounded Ctrl+V paste — `timeout 1`,
+8 KiB cap, plain text only — so the no-ambient-property still holds).
 
 **Alternatives considered:** A wider top-anchored window; a narrow dropdown.
 
@@ -419,7 +421,16 @@ not reliably supported by the kernel driver).
 
 ## ADR-019 — The plugin self-provisions the system daemon via polkit
 
-**Decision:** The `omarchy-shell` plugin **self-provisions** the system daemon.
+> **Amended 2026-12-30:** the "self-provisions on first start" behavior was
+> REMOVED: the plugin never raises the polkit prompt on its own — not on
+> shell startup, not on any timer (`Service.qml`'s header comment records the
+> rule; the 2026-12-04 marketplace finding is the reason). The mechanism below
+> (bootstrap.sh, pinned digests, `pkexec install.sh --from-plugin`) is
+> unchanged, but it runs only on an explicit user action: the search overlay's
+> settings panel (**System daemon → Set up**) or the `setup` IPC target.
+> ADR-019's bootstrap-on-first-start description is historical.
+
+**Decision (historical):** The `omarchy-shell` plugin **self-provisions** the system daemon.
 On first start, `Service.qml` runs `scripts/bootstrap.sh`, which ensures the
 daemon binary is available and escalates with **`pkexec`** (polkit) to run
 `scripts/install.sh --from-plugin` as root. The user authenticates once in the

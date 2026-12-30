@@ -27,14 +27,24 @@ Add the plugin from the Omarchy marketplace (or by URL) and enable it:
 omarchy plugin add https://github.com/brrrassica/omavrything.git --enable
 ```
 
-On first start the plugin **self-provisions** the system daemon. It fetches the
-release binaries and verifies them against SHA-256 digests pinned in the
-reviewed source (`scripts/daemon-checksums.txt`); the installer re-verifies them
-before copying them into `/usr/bin` and running them as root. It then asks for
-administrator authentication once in the Omarchy polkit dialog. **Authenticate
-once when prompted**; the daemon, the `omavrything` user/group, the systemd
-service, and the D-Bus/polkit policy are installed and started for you. No
-terminal and no manual command is required.
+The plugin does NOT install the daemon on its own (no polkit prompt is ever
+raised automatically — a deliberate rule after the 2026-12-04 marketplace
+finding). Setting up the system daemon is an **explicit action in the search
+overlay's settings panel**:
+
+1. Summon the overlay: click the plugin's bar widget (magnifier icon), or bind
+   the hotkey below and press it.
+2. With the daemon not installed the overlay opens with a
+   "Search daemon unavailable" notice — open the settings panel (gear icon)
+   and click **System daemon → Set up**.
+3. **Authenticate once** in the Omarchy polkit dialog. The plugin fetches the
+   release binaries and verifies them against SHA-256 digests pinned in the
+   reviewed source (`scripts/daemon-checksums.txt`); the installer re-verifies
+   them before copying them into `/usr/bin` and running them as root. The
+   daemon, the `omavrything` user/group, the systemd service, and the
+   D-Bus/polkit policy are installed and started for you. No terminal and no
+   manual command is required. To retry a dismissed prompt, run
+   `omarchy-shell tech.alatcerdas.omavrything setup`.
 
 Then bind a hotkey in `~/.config/hypr/bindings.lua`:
 

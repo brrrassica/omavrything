@@ -19,8 +19,11 @@
 # Exit codes:
 #   0    the system daemon is installed (or the user previously declined)
 #   1    the install did not complete
-#   126  pkexec: authentication dismissed or not authorized
-#   127  pkexec: the installer could not be executed
+#   126  pkexec: authentication dismissed OR not authorized
+#   127  pkexec: the program could not be executed
+#
+# (Codes per pkexec(1) and docs/troubleshooting.md: 126 = dismissed or not
+# authorized, 127 = could not be executed.)
 #
 # Known residual risk (issue #196): install.sh is read from the user-writable
 # plugin tree AFTER the polkit dialog is accepted, so a user-level process can
