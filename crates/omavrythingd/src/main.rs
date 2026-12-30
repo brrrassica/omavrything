@@ -255,17 +255,29 @@ fn main() {
     // sweep would lazy-unmount the running instance's live read-only NTFS
     // mounts. A second flock inside the root excludes every instance that can
     // touch the root, whatever its socket. Held for the process lifetime.
-    let _mount_root_lock = match ntfs::acquire_mount_root_lock() {
-        Ok(Some(file)) => Some(file),
-        Ok(None) => None,
-        Err(err) => {
-            error!(
-                error = %err,
-                "cannot acquire the private-mount root lock: another omavrythingd \
-                 is using it, or the lock path is not usable"
-            );
-            std::process::exit(1);
+    //
+    // Only an instance that actually operates the private-mount root takes
+    // the lock: with NTFS disabled (`ntfs = false`) the daemon never runs the
+    // reconciliation, the shutdown sweep, or the hotplug watcher, so it
+    // cannot disturb the root and has nothing to exclude. Taking the lock
+    // unconditionally would make two concurrent NTFS-disabled instances
+    // (integration tests, a developer's second daemon) fatal to each other
+    // for no protective gain.
+    let _mount_root_lock = if config.ntfs() {
+        match ntfs::acquire_mount_root_lock() {
+            Ok(Some(file)) => Some(file),
+            Ok(None) => None,
+            Err(err) => {
+                error!(
+                    error = %err,
+                    "cannot acquire the private-mount root lock: another omavrythingd \
+                     is using it, or the lock path is not usable"
+                );
+                std::process::exit(1);
+            }
         }
+    } else {
+        None
     };
     let listener = match UnixListener::bind(&args.socket) {
         Ok(listener) => listener,
