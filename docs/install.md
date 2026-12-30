@@ -26,6 +26,14 @@ once when prompted**. The daemon, the `omavrything` user/group, the systemd
 service, and the D-Bus/polkit policy are installed and started for you — no
 terminal and no manual command. Then bind a hotkey (§4).
 
+**Known residual risk (issue #196):** `install.sh` is read from the
+user-writable plugin tree *after* the polkit dialog is accepted, so a
+user-level process could in principle swap the installer bytes in that window.
+The exposure is bounded — the installer runs only on your explicit click, and
+the binaries it installs are digest-verified against the reviewed source — but
+the structural fix (a root-owned helper anchored outside the plugin tree) is
+tracked in issue #196 for a future cycle.
+
 The bootstrap compares the installed daemon's `--version` with the plugin
 manifest. After a plugin update it re-runs the installer for the new version
 instead of treating the old binary as "already installed", so a security fix in
