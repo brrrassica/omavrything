@@ -3,7 +3,7 @@
 Baseline search-latency, indexing-throughput, and memory numbers, measured with
 [`scripts/benchmark.sh`](../scripts/benchmark.sh). The script drives a real
 daemon over the Unix socket, so the numbers include the socket round-trip and
-the daemon's own scan — not just the in-memory index. It also samples the
+the daemon's own scan, not just the in-memory index. It also samples the
 daemon's resident set size (RSS) and its peak (the kernel's `VmHWM` high-water
 mark), and reports the per-record memory cost.
 
@@ -15,7 +15,7 @@ scripts/benchmark.sh --full     # larger sizes + the rescan measurement
 scripts/benchmark.sh --json     # machine-readable summary on stdout
 ```
 
-## 0.1.7 baseline — 2026-10-13
+## 0.1.7 baseline (2026-10-13)
 
 **Environment:** 16 logical cores, Linux 7.2, `omavrythingd 0.1.7` (release
 build), live index of **736,460 entries**. Wall-clock round-trip per query,
@@ -42,7 +42,7 @@ before the v0.2.0 indexing/search work.
 RSS is the daemon's resident set size; peak is the kernel's `VmHWM` high-water
 mark, which captures the scan's transient peak even after the daemon trims its
 heap. "Index" is the daemon's own accounting of the in-memory index
-(`memory_bytes`) — the cache itself, excluding the binary, allocator, and thread
+(`memory_bytes`): the cache itself, excluding the binary, allocator, and thread
 stacks.
 
 | Mode | Entries | RSS | Peak RSS | RSS/record | Peak/record | Index/record |
@@ -71,16 +71,16 @@ reproducible and independent of the installed index.
 
 Two measurements cover "search while the index is being updated":
 
-- **Live updates (inotify burst)** — files are created while the search loop
+- **Live updates (inotify burst)**: files are created while the search loop
   runs; the watcher applies the events under the index write lock. On the
   50,000-file tree the p50 rose from **3.18 ms** (idle) to **3.54 ms** (during
-  the burst) — a ~11 % increase, with the p99 rising from 4.33 ms to 4.99 ms.
-- **Periodic rescan** — the rescan is idle-gated (1-minute load, CPU idle, and
+  the burst), a ~11 % increase, with the p99 rising from 4.33 ms to 4.99 ms.
+- **Periodic rescan**: the rescan is idle-gated (1-minute load, CPU idle, and
   the login1 idle hint), so an **active desktop session vetoes it** and the
   measurement reports zero windows. It runs in an idle session or in CI; use
   `--rescan` (or `--full`) to include it.
 
-## 0.2.0 baseline — 2026-10-14
+## 0.2.0 baseline (2026-10-14)
 
 **Environment:** 16 logical cores, Linux 7.2, release build. The live daemon is
 the 0.2.0-rc1 build on the real index (**735,133 entries, 8 roots**). This is the

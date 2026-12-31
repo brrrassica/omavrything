@@ -85,15 +85,15 @@ the lock. Encoding is O(index size) and the write is a few hundred MB at most;
 it runs every `snapshot_interval` (default 300 s), on clean shutdown, and when
 the idle evictor runs (only if the optional, experimental idle eviction is
 enabled; it is disabled by default). It is not a meaningful idle cost, but on a
-very large index the encode is a brief CPU burst — raise `snapshot_interval` if
+very large index the encode is a brief CPU burst; raise `snapshot_interval` if
 that is undesirable.
 
 ## 5. Memory cap behaviour
 
 The daemon's memory is bounded by the systemd unit, not by an in-process cap:
 
-- `MemoryHigh=4G` — the kernel starts reclaiming and throttling above this.
-- `MemoryMax=5G` — a hard cap; exceeding it triggers the OOM killer for the
+- `MemoryHigh=4G`: the kernel starts reclaiming and throttling above this.
+- `MemoryMax=5G`: a hard cap; exceeding it triggers the OOM killer for the
   cgroup.
 
 Both values are set from measurement rather than headroom guesswork:

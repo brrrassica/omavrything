@@ -27,7 +27,7 @@ anywhere:
 | Query | Matches |
 | --- | --- |
 | `report` | `report.pdf`, `2024-report.txt`, `my-reports/` |
-| `REPORT` | The same files — matching is case-insensitive. |
+| `REPORT` | The same files; matching is case-insensitive. |
 | `doc` | `Documents/`, `doc.txt`, `mydoc/` |
 
 Matching is over the **whole path**, not just the file name, so a term can match
@@ -61,12 +61,12 @@ Non-ASCII terms are matched with a Unicode-aware lowercase comparison, so
 
 Results are ranked, best first, by:
 
-1. **Name match** — files whose terms all match within the basename rank above
+1. **Name match**: files whose terms all match within the basename rank above
    files that only match in a parent directory.
-2. **Match position** — an earlier match in the path ranks higher.
-3. **Path length** — a shorter full path ranks higher.
-4. **Depth** — a shallower path ranks higher.
-5. **Recency** — a more recently modified file ranks higher.
+2. **Match position**: an earlier match in the path ranks higher.
+3. **Path length**: a shorter full path ranks higher.
+4. **Depth**: a shallower path ranks higher.
+5. **Recency**: a more recently modified file ranks higher.
 
 The ranking is applied by the daemon. In the scratchpad you can re-sort the
 returned page by clicking a column header (name, size, modified, path); a fresh
@@ -100,13 +100,13 @@ omavry search "invoice 2024" | head -n 5
 
 ## What is not supported
 
-- **Wildcards** (`*.pdf`) — a `*` is matched literally.
-- **Regular expressions** — patterns are plain substrings.
-- **Boolean operators** (`OR`, `NOT`, `-term`) — all terms are ANDed; there is
+- **Wildcards** (`*.pdf`): a `*` is matched literally.
+- **Regular expressions**: patterns are plain substrings.
+- **Boolean operators** (`OR`, `NOT`, `-term`): all terms are ANDed; there is
   no negation or alternation.
-- **Field prefixes** (`ext:pdf`, `size:>1M`) — not parsed; `ext:pdf` is matched
+- **Field prefixes** (`ext:pdf`, `size:>1M`): not parsed; `ext:pdf` is matched
   as the literal substring `ext:pdf`.
-- **Quoted phrases** — quotes are matched literally, not as grouping.
+- **Quoted phrases**: quotes are matched literally, not as grouping.
 
 These may arrive in a later release; the query parser is intentionally minimal
 in the current release.

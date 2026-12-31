@@ -42,7 +42,7 @@ allowed to connect.
 
 2. **Which socket is it using?** The system service uses
    `/run/omavrything/omavrything.sock`; a user-run daemon uses
-   `$XDG_RUNTIME_DIR/omavrything.sock` — and refuses to start without it (a
+   `$XDG_RUNTIME_DIR/omavrything.sock`, and refuses to start without it (a
    world-writable directory like `/tmp` is rejected as a socket location, a
    2026-12-04 marketplace finding, so there is no `/tmp` fallback). A
    user-run daemon and the system service do **not** share a socket, so a
@@ -64,7 +64,7 @@ allowed to connect.
 
    Group membership only applies to **new** sessions: log out and back in. The
    installer also applies a socket ACL for the current session, so the widget
-   works immediately after the install — but that ACL dies with the session
+   works immediately after the install, but that ACL dies with the session
    and is **not** reapplied when the daemon restarts later (the panel's
    "Restart daemon", an installer re-run, or systemd reviving the service).
    If you are not in the `omavrything` group, every daemon restart leaves
@@ -156,7 +156,7 @@ updates entirely with `--no-watch`.
 
 A separate case is kernel queue overflow (`IN_Q_OVERFLOW`: the events queue
 itself filled, even with watches available). Since 0.3.0 the daemon reacts
-with an immediate full rescan of the roots — not the next idle window — and
+with an immediate full rescan of the roots (not the next idle window) and
 re-walks the roots into the watcher afterwards, so a directory created during
 the dropped-events window is watched too. Overflow-triggered rescans back off
 (30 s cooldown) so a large sync wave cannot turn into rescan → overflow →
@@ -319,14 +319,14 @@ omarchy-shell tech.alatcerdas.omavrything ping
 daemon unavailable" and no authentication dialog appears.
 
 Nothing is wrong yet: **the plugin never prompts on its own.** Installing the
-system daemon is an explicit action — open the search overlay (click the bar
+system daemon is an explicit action: open the search overlay (click the bar
 widget or press the hotkey), open the settings panel, and click the
 **System daemon** row ("Not installed — click to set up"; or run
 `omarchy-shell tech.alatcerdas.omavrything setup`). Only THAT raises the pkexec
 prompt, which needs a **polkit
 authentication agent** running in the session. Omarchy ships one as a shell
 plugin (`omarchy.polkit`); it runs inside the `omarchy-shell` process, so it does
-**not** appear as a separate process in `pgrep` — do not conclude "no agent" from
+**not** appear as a separate process in `pgrep`; do not conclude "no agent" from
 a process scan.
 
 1. **Retry the prompt.** A dismissed prompt writes a marker so it does not recur
@@ -385,10 +385,10 @@ never becomes available.
    ```
 
 2. **Look at the setup error text.** The settings panel shows the bootstrap
-   step's stderr (not just "Setup failed") — a network failure, a digest
+   step's stderr (not just "Setup failed"): a network failure, a digest
    mismatch, and a refused installer all print their actual reason there.
 
-3. **Run the doctor** — it checks the socket, its mode/owner, group
+3. **Run the doctor**: it checks the socket, its mode/owner, group
    membership, and whether the installed plugin version matches the daemon's:
 
    ```sh
@@ -400,15 +400,15 @@ never becomes available.
 The plugin bootstrap escalates through the root-owned
 `/usr/lib/omavrything/privileged-install` launcher, which only runs an
 installer whose SHA-256 is anchored for the plugin's version (see
-[ADR-020](decisions.md#adr-020--the-plugin-escalation-runs-a-root-owned-digest-anchored-launcher)).
+[ADR-020](decisions.md#adr-020-the-plugin-escalation-runs-a-root-owned-digest-anchored-launcher)).
 Two refusals are possible:
 
-- **Exit 124 — "no anchored installer digest for version X".** The installed
+- **Exit 124: "no anchored installer digest for version X".** The installed
   system package (or last manual install) predates the plugin tree, so the
   launcher has no digest pin for the version asking to run. Re-anchor by
   updating the system package (`pacman -Syu` for AUR installs), or run the
-  manual installer once from the updated tree — a root moment, which installs
-  the launcher and the fresh digest pin:
+  manual installer once from the updated tree (a root moment, which installs
+  the launcher and the fresh digest pin):
 
   ```sh
   sudo scripts/install.sh          # from the updated checkout or archive
@@ -416,7 +416,7 @@ Two refusals are possible:
 
   Afterwards the plugin flow works again for that version.
 
-- **Exit 125 — "does not match the anchored digest".** The plugin tree's
+- **Exit 125: "does not match the anchored digest".** The plugin tree's
   `install.sh` is not the reviewed source the anchor was recorded from. Do
   not retry; re-install the plugin from a trusted source, and investigate the
   tree (a plugin directory that changed underneath you is the threat this
@@ -430,7 +430,7 @@ Two refusals are possible:
   lock is blocking a user-run daemon; remove it with `sudo` (see above). The
   system service uses `/run/omavrything` and `/var/lib/omavrything`, created by
   the installer and the tmpfiles.d drop-in (not `RuntimeDirectory=`/
-  `StateDirectory=` — their stop-time cleanup must not interact with the live
+  `StateDirectory=`; their stop-time cleanup must not interact with the live
   NTFS mounts under `/run/omavrything/ntfs`).
 - **Config rejected.** Unknown keys in `/etc/omavrything/config.toml` are
   rejected so a typo is reported rather than silently ignored. The error names
@@ -442,8 +442,8 @@ Two refusals are possible:
 
 ## Getting more help
 
-- [`install.md`](install.md) — installation and setup.
-- [`daemon.md`](daemon.md) — flags, configuration, protocol, and D-Bus.
-- [`search-syntax.md`](search-syntax.md) — query syntax.
-- [`omarchy-shell-integration.md`](omarchy-shell-integration.md) — the plugin and
+- [`install.md`](install.md): installation and setup.
+- [`daemon.md`](daemon.md): flags, configuration, protocol, and D-Bus.
+- [`search-syntax.md`](search-syntax.md): query syntax.
+- [`omarchy-shell-integration.md`](omarchy-shell-integration.md): the plugin and
   the focus constraint.

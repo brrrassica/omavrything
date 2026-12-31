@@ -30,7 +30,7 @@ ASSETS = ROOT / "assets"
 REPO = "https://github.com/brrrassica/omavrything"
 SITE_URL = "https://omavrything.alatcerdas.tech"
 DEFAULT_DESC = (
-    "Instant, index-backed file search for Omarchy 4.x — Everything for Linux. "
+    "Instant, index-backed file search for Omarchy 4.x: Everything for Linux. "
     "A search bar in omarchy-shell backed by a root index daemon."
 )
 
@@ -119,7 +119,7 @@ def rewrite_links(fragment: str) -> str:
 def page(title: str, body: str, *, depth: int, desc: str = DEFAULT_DESC,
          sidebar: str = "", page_url: str = "", edit: str = "") -> str:
     root = "../" * depth
-    full_title = title if title.startswith("omavrything") else f"{title} — omavrything"
+    full_title = title if title.startswith("omavrything") else f"{title} | omavrything"
     desc_e = html.escape(desc, quote=True)
     article = f'<article class="article">\n{body}\n{edit}\n</article>'
     inner = f'<div class="docs">\n{sidebar}\n{article}\n</div>' if sidebar else article
@@ -160,7 +160,7 @@ def page(title: str, body: str, *, depth: int, desc: str = DEFAULT_DESC,
     <a href="{REPO}">Source</a>
     <a href="{REPO}/releases">Releases</a>
     <a href="{root}docs/index.html">Docs</a>
-    <span class="spacer">Omavrything — “Everything for Linux.”</span>
+    <span class="spacer">Omavrything: “Everything for Linux.”</span>
   </div>
 </footer>
 </body>
@@ -219,7 +219,7 @@ def build(out: Path) -> None:
     landing_src = (SITE / "index.md").read_text()
     landing_body = rewrite_links(render_markdown(landing_src))
     landing_body = landing_body.replace("<!--screenshot-->", screenshot_block())
-    (out / "index.html").write_text(page("omavrything — instant file search for Omarchy",
+    (out / "index.html").write_text(page("omavrything: instant file search for Omarchy",
                                          landing_body, depth=0, page_url="index.html"))
 
     # Documentation index + pages

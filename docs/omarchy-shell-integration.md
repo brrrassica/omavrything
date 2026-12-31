@@ -88,7 +88,7 @@ omarchy-shell tech.alatcerdas.omavrything ping
 
 If a binding does nothing, confirm the plugin is enabled
 (`omarchy plugin enable tech.alatcerdas.omavrything --section center`) and that the shell was
-restarted after installing it — a plugin rescan alone does not recompile the
+restarted after installing it; a plugin rescan alone does not recompile the
 QML. See [`troubleshooting.md`](troubleshooting.md#the-search-bar-does-not-appear).
 
 ## Install and enable
@@ -112,10 +112,10 @@ sudo scripts/install.sh
 The bar widget is placed in the center section, right of the `omarchy.clock`
 anchor. The overlay and service are enabled by the same command.
 
-## System-daemon setup (pkexec) — always an explicit user action
+## System-daemon setup (pkexec): always an explicit user action
 
 The system daemon is NOT installed automatically. The plugin never raises a
-polkit prompt on its own — not on first start, not on any timer (a deliberate
+polkit prompt on its own: not on first start, not on any timer (a deliberate
 rule after the 2026-12-04 marketplace finding: a background process that can
 spawn a root installer unattended is exactly the pattern that got plugins
 pulled from marketplaces). Two explicit triggers exist:
@@ -131,7 +131,7 @@ pulled from marketplaces). Two explicit triggers exist:
 Both run `scripts/bootstrap.sh`, which:
 
 1. Exits immediately if the daemon binary or socket already exists (and is a
-   no-op after a previous dismissal — a marker under
+   no-op after a previous dismissal: a marker under
    `$XDG_CACHE_HOME/omavrything/`; `--force` re-raises the prompt).
 2. Locates the daemon binary: the plugin tree (`shell/omavrything/bin/`), then
    `bin/`, then `scripts/fetch-daemon.sh`, which downloads the release asset
@@ -159,17 +159,17 @@ the input at the top and a results table below. The table shows **name**,
 **size**, **modified**, and **path** so duplicates are distinguishable.
 
 The plugin is `keepLoaded`, so the overlay stays resident in the shell. Its
-search field is a **custom, non-native input** — a focusable `Item` that renders
-the query with a `Text` element and edits it from `Keys.onPressed` — not a
+search field is a **custom, non-native input**: a focusable `Item` that renders
+the query with a `Text` element and edits it from `Keys.onPressed`, not a
 `TextInput`. On Qt 6.12 a native editable `TextInput` connects to
 `QClipboard::dataChanged` and synchronously reads the foreign text over the
 Wayland transfer with no aggregate byte limit and no total deadline, so a
 streaming clipboard owner could stall or exhaust the shared shell with no paste
 action and no field focus. Gating the input on the open state only removed it
 while the window was hidden; the class remained while the overlay was open. A
-custom input has no AMBIENT clipboard connection — the only clipboard read is
+custom input has no AMBIENT clipboard connection; the only clipboard read is
 the explicit, bounded Ctrl+V path (see SearchOverlay.qml: `timeout 1`, 8 KiB
-cap, plain text only) — so the class cannot recur. The
+cap, plain text only), so the class cannot recur. The
 field is still created lazily by a `Loader` gated on the overlay's open state,
 and torn down on close.
 
@@ -191,8 +191,8 @@ Two more daemon-management rows live there:
 
 - **System daemon** (visible while no daemon socket is reachable): runs the
   privileged setup (`scripts/bootstrap.sh`, which escalates with `pkexec`).
-  While the unit is installed but the socket is merely unreachable — a
-  restart, or systemd's restart backoff — the row reads "Installed — daemon
+  While the unit is installed but the socket is merely unreachable (a
+  restart, or systemd's restart backoff), the row reads "Installed — daemon
   starting…" instead of inviting a re-install.
 - **Restart daemon** (visible while the system daemon's socket is the
   connected one): runs `pkexec systemctl restart omavrythingd.service` for
@@ -223,8 +223,8 @@ The mirror is a private per-user channel and is deliberately confined to
 predictable path in a world-writable directory would let another local user
 pre-create the file as a symlink (the overlay would then overwrite the link
 target with the query) or feed the bar arbitrary content. When
-`XDG_RUNTIME_DIR` is unset — which a Wayland session never does — the mirror is
+`XDG_RUNTIME_DIR` is unset (which a Wayland session never does), the mirror is
 disabled rather than made world-writable. (The daemon socket has no `/tmp`
 fallback either: the CLI fails closed on a world-writable parent, and the
-daemon refuses a world-writable socket directory outright — see
+daemon refuses a world-writable socket directory outright (see
 docs/troubleshooting.md.)

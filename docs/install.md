@@ -1,7 +1,7 @@
 # Installation and setup
 
 `omavrything` is at **v0.3.1**. Install it as an Omarchy plugin (§0), or from a
-release archive or source (§1–2). It targets **Omarchy Quattro (4.x)** only —
+release archive or source (§1–2). It targets **Omarchy Quattro (4.x)** only:
 Hyprland, `omarchy-shell` (Quickshell), Arch Linux. There is no backwards
 compatibility with earlier Omarchy releases that used waybar.
 
@@ -14,8 +14,8 @@ omarchy plugin add https://github.com/brrrassica/omavrything.git --enable
 The plugin does NOT install the daemon on its own. No polkit prompt is ever
 raised automatically (a deliberate rule after the 2026-12-04 marketplace
 finding): setting up the system daemon is an **explicit user action** from the
-search overlay's settings panel — gear icon → the **System daemon** row
-("Not installed — click to set up") — or
+search overlay's settings panel (gear icon → the **System daemon** row,
+"Not installed — click to set up"), or
 the `omarchy-shell tech.alatcerdas.omavrything setup` IPC. The setup fetches
 the release binaries and verifies them against SHA-256 digests pinned in the
 reviewed source (`scripts/daemon-checksums.txt`), then escalates with
@@ -29,7 +29,7 @@ the pinned digests before it copies them into `/usr/bin` and runs them as
 root. The Omarchy polkit agent (`omarchy.polkit`) shows a GUI authentication
 dialog; **authenticate once when prompted**. The daemon, the `omavrything`
 user/group, the systemd service, and the D-Bus/polkit policy are installed
-and started for you — no terminal and no manual command. Then bind a hotkey
+and started for you: no terminal and no manual command. Then bind a hotkey
 (§4).
 
 **Privileged installer (issue #196):** the plugin tree is user-writable, and
@@ -37,13 +37,13 @@ and started for you — no terminal and no manual command. Then bind a hotkey
 the installer used to be readable-swappable in the authorization-to-exec
 window. The root-owned launcher closes it: the executed file is digest-anchored
 outside the plugin tree, and a mismatch (exit 125) or a version the system
-does not anchor yet (exit 124 — update the system package, or run
+does not anchor yet (exit 124: update the system package, or run
 `sudo scripts/install.sh` once from the updated tree to re-anchor) is refused
 with guidance (see
 [troubleshooting](troubleshooting.md#re-anchoring-the-privileged-installer-bootstrap-exits-124125)).
 The FIRST install on a system with no previous root moment still escalates
-directly to the plugin tree's installer — a documented residual that only a
-previous root moment can remove — and its two digest limits remain: on a
+directly to the plugin tree's installer (a documented residual that only a
+previous root moment can remove), and its two digest limits remain: on a
 first install the pins come from the same user-writable tree, and the upgrade
 anchor only detects pins whose *name* is still present with a *changed*
 digest. pkexec is only ever raised by an explicit user action, never
@@ -56,7 +56,7 @@ the reviewed source reaches existing installations once the user runs the
 setup action (see the Update section of the README). The checksum pins in
 `scripts/daemon-checksums.txt` must include the new version, or the fetch and
 installer refuse to proceed. The pins must be committed before
-the `v<version>` tag is pushed, so there is no post-release digest push — the
+the `v<version>` tag is pushed, so there is no post-release digest push: the
 tagged tree is the pinned tree.
 
 The manual `sudo scripts/install.sh` path (§6) remains for **headless or offline**
@@ -205,9 +205,9 @@ The daemon also ships a man page: `man omavrythingd`.
 
 ## Next steps
 
-- [`omarchy-shell-integration.md`](omarchy-shell-integration.md) — the plugin
+- [`omarchy-shell-integration.md`](omarchy-shell-integration.md): the plugin
   structure and the focus constraint that shapes it.
-- [`daemon.md`](daemon.md) — the daemon, its flags, and the socket protocol.
-- [`search-syntax.md`](search-syntax.md) — the query syntax and ranking.
-- [`troubleshooting.md`](troubleshooting.md) — common issues (socket
+- [`daemon.md`](daemon.md): the daemon, its flags, and the socket protocol.
+- [`search-syntax.md`](search-syntax.md): the query syntax and ranking.
+- [`troubleshooting.md`](troubleshooting.md): common issues (socket
   permissions, inotify limits, NTFS mounts).

@@ -14,7 +14,7 @@ target platform.
 **Runner placement is a security boundary.** Code the maintainer did not author
 must never run on the runner that later performs a write-privileged release. The
 trust predicate is: a **push to `develop`**, OR a **pull request authored by the
-first-party maintainer (`brrrassica`)** — GitHub-authenticated via the event
+first-party maintainer (`brrrassica`)**, GitHub-authenticated via the event
 payload, so the login cannot be spoofed. On-premise CI uses its own
 `ci-selfhost-cache` volume, separate from the release's `release-cache` and the
 gate's `gate-cache`, so no CI job can plant config a release build reads
@@ -67,7 +67,7 @@ ci.yml                -> /home/github-runner/ci-selfhost-cache  (develop-push CI
 ```
 
 This separation is why a CI job cannot leave a `$CARGO_HOME/config.toml`
-`rustc-wrapper` that a later release build would execute — and why a PR job,
+`rustc-wrapper` that a later release build would execute, and why a PR job,
 which never runs on the self-hosted runner and can never mount a host volume,
 cannot reach any of them. Each self-hosted CI job also fails fast with the exact
 `mkdir -p` command if its volume is absent, rather than surfacing an obscure
@@ -83,29 +83,29 @@ job roles (the three cargo-compiling ones in two runner variants; the
 checksums-superset pinning job is described in the release-pinning section
 below):
 
-- **build** — `cargo fmt --check`, `cargo clippy -D warnings`, and `cargo test`
+- **build**: `cargo fmt --check`, `cargo clippy -D warnings`, and `cargo test`
   (debug and release). A separate `cargo build` was dropped: `cargo test`
   already compiles every workspace target.
-- **qml** — `scripts/lint-qml.sh` runs `qmllint` over the shell plugin's QML
+- **qml**: `scripts/lint-qml.sh` runs `qmllint` over the shell plugin's QML
   (`qt6-declarative`). The omarchy shell modules are absent in the container, so
   the `qs.*` imports are reported as warnings; the job still catches QML syntax
   and semantic errors.
-- **cross-check** — `cargo check --target aarch64-unknown-linux-gnu` in the
+- **cross-check**: `cargo check --target aarch64-unknown-linux-gnu` in the
   pinned cross container, so an aarch64-only break is caught on every push
   (issue #169).
-- **fuzz** — a short `cargo-fuzz` smoke session of the snapshot and protocol
+- **fuzz**: a short `cargo-fuzz` smoke session of the snapshot and protocol
   targets (nightly toolchain).
-- **audit** — `cargo audit` for dependency advisories. This job runs on the
+- **audit**: `cargo audit` for dependency advisories. This job runs on the
   runner host rather than in a container, because advisories are
   platform-independent (they only read `Cargo.lock`).
-- **smoke** — `scripts/ci-smoke.sh` exercises install → enable → search →
+- **smoke**: `scripts/ci-smoke.sh` exercises install → enable → search →
   uninstall inside the Arch container.
-- **bench** — `scripts/benchmark.sh --quick --hermetic --budgets` checks the
+- **bench**: `scripts/benchmark.sh --quick --hermetic --budgets` checks the
   hermetic p50/p95 and cold-scan throughput against the performance budgets.
-- **test-arm64** — the native arm64 CI job; dispatched only when the
-  `ARM64_RUNNER` repository variable is `ready` (a Raspberry Pi 4 runner —
+- **test-arm64**: the native arm64 CI job; dispatched only when the
+  `ARM64_RUNNER` repository variable is `ready` (a Raspberry Pi 4 runner;
   setup in [docs/arm64-ci.md](arm64-ci.md)).
-- **package** — builds the release archive with `scripts/package-release.sh` and
+- **package**: builds the release archive with `scripts/package-release.sh` and
   uploads it as a build artifact, so a broken release is caught before a tag.
   The archive is reproducible: `package-release.sh` normalises entry timestamps,
   modes, ownership, and ordering (and self-checks by zipping the staging tree
@@ -127,7 +127,7 @@ verified it.
 
 Three things now prevent that:
 
-**1. A pre-tag gate —
+**1. A pre-tag gate:
 [`.github/workflows/prepare-release.yml`](../.github/workflows/prepare-release.yml).**
 Run it on the release branch before tagging:
 
@@ -201,7 +201,7 @@ scripts/verify-release-pin.sh         # digests match
 ```
 
 The release job additionally refuses a tag that is not annotated, or that no
-longer resolves to the commit it was created on — the 0.2.5 tag was re-pointed
+longer resolves to the commit it was created on; the 0.2.5 tag was re-pointed
 after the fact, which no digest check can catch. After publishing it downloads
 the tag tarball and reports the correct `PKGBUILD` `sha256sums` in the job
 summary, so the AUR step is a copy rather than a remembered `updpkgsums`.
@@ -301,10 +301,10 @@ Search scans the index, narrowed by the candidate index when the query allows
 it; a broad query that cannot be narrowed still scales with the index size.
 Three tools measure it:
 
-- **End-to-end benchmark** — [`scripts/benchmark.sh`](../scripts/benchmark.sh)
+- **End-to-end benchmark**: [`scripts/benchmark.sh`](../scripts/benchmark.sh)
   drives a real daemon over the Unix socket and reports wall-clock latency
   distributions (p50/p95/p99/max) for selective, broad, and no-match queries,
-  the cold-scan indexing throughput, and — the interesting case — search
+  the cold-scan indexing throughput, and the interesting case, search
   latency *while the index is being rebuilt* (a rescan) and *while it is being
   updated live* (an inotify burst). It also benchmarks the live installed
   daemon when one is reachable:
@@ -320,7 +320,7 @@ Three tools measure it:
   script ships in the release archive under `scripts/` and in the AUR package
   under `/usr/share/omavrything/scripts/`.
 
-- **Standalone profiler** — builds a synthetic index and times a query (or a
+- **Standalone profiler**: builds a synthetic index and times a query (or a
   simulated burst of typing) with a stage-by-stage breakdown:
 
   ```sh
@@ -332,7 +332,7 @@ Three tools measure it:
   when it detects one. On a 1M-record index a broad query is ~6-18 ms; selective
   queries are narrowed by the candidate index and are much faster.
 
-- **Daemon query profiler** — set `OMAVRYTHING_PROFILE=1` when starting the
+- **Daemon query profiler**: set `OMAVRYTHING_PROFILE=1` when starting the
   daemon and every search logs a breakdown to stderr:
 
   ```sh
